@@ -628,6 +628,7 @@ def test_taskbar_shell_repairs_only_icon_and_is_idempotent(desktop):
 
 
 def test_completion_options_and_native_badge(desktop):
+    from ctypes import wintypes
     import win32con as c
     import win32gui as g
     from pywinauto import Desktop as UI
@@ -640,7 +641,8 @@ def test_completion_options_and_native_badge(desktop):
     assert not state["completionBadge"] and not state["completionSound"] and state["completionCount"] == 0
 
     def minimize():
-        g.PostMessage(w, c.WM_SYSCOMMAND, c.SC_MINIMIZE, 0)
+        # Drive the real Win32 state directly, without racing a WebView/UIA focus handoff.
+        assert ctypes.windll.user32.ShowWindowAsync(wintypes.HWND(w), c.SW_SHOWMINNOACTIVE)
         until(lambda: g.IsIconic(w))
 
     def complete():
@@ -652,9 +654,6 @@ def test_completion_options_and_native_badge(desktop):
         state = prefs()
         return state["completionCount"] == count and state["completionBadgeLocation"] == location
 
-    minimize()
-    complete()
-    assert badged(0, None)
     assert lab.second("settings") == 0
     badge = control(app, "CheckBox", "任务栏数字角标")
     sound = control(app, "CheckBox", "任务结束提示音")
@@ -662,7 +661,9 @@ def test_completion_options_and_native_badge(desktop):
     badge.toggle()
     until(lambda: prefs()["completionBadge"])
     assert not prefs()["completionSound"]
-    control(app, "Button", "关闭弹窗").invoke()
+    dialog_close = app.child_window(title="关闭弹窗", control_type="Button")
+    dialog_close.wait("exists visible", timeout=10).invoke()
+    dialog_close.wait_not("visible", timeout=10)
 
     minimize()
     complete()
@@ -682,8 +683,11 @@ def test_completion_options_and_native_badge(desktop):
     complete()
     until(lambda: badged(1, "tray"))
     assert not g.IsWindowVisible(w)
-    lab.api("desktop/preferences", "PATCH", {"completionBadge": False, "completionSound": True})
+    lab.api("desktop/preferences", "PATCH", {"completionBadge": False})
     until(lambda: badged(0, None))
+    complete()
+    assert badged(0, None)
+    lab.api("desktop/preferences", "PATCH", {"completionSound": True})
     lab.halt()
     lab.start()
     state = until(lambda: (state if (state := prefs())["ready"] else None))
