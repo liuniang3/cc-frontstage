@@ -320,7 +320,9 @@ def test_terminal_question_native_multiselect_has_no_second_popup(lab, monkeypat
             assert not lab.api("runs")["runs"]
             for key in ("\x1b[B", "\r", "\x1b[A", "\r", "\t"):
                 post("input",{"text":key}); time.sleep(.24)
-            wait_for(lambda: raw_has_text("Second,First"),12)
+            # Native CLI versions may render the submit page as incremental screen
+            # updates without reprinting the selected labels contiguously. Verify
+            # the real submitted answers below instead of requiring that echo.
             post("input",{"text":"\r"})
             result = wait_for(lambda: next((c['question_result'] for c in lab.mock.calls if 'question_result' in c), None), 18)
             assert '"Select several?"="Second, First"' in result['content']
