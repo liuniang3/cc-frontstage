@@ -128,18 +128,16 @@ def public_event(row, *, public_view=False):
             if not kind:
                 return
             content = item.get("content")
-            text = tidy(item.get("text")) or (
-                tidy(
-                    "".join(
-                        tidy(b.get("text"))
-                        for b in content
-                        if isinstance(b, dict)
-                        and b.get("type") in ("Text", "text", "output_text")
-                    )
+            if isinstance(content, list):
+                content = "".join(
+                    b["text"] for b in content if isinstance(b, dict)
+                    and b.get("type") in ("Text", "text", "output_text")
+                    and isinstance(b.get("text"), str)
                 )
-                if isinstance(content, list)
-                else ""
-            )
+            # These are public replies, not tool previews. Keep Markdown intact.
+            text = tidy(item.get("text") or content, None)
+            if not text:
+                return
         elif typ in ("Reasoning", "reasoning"):
             # A raw model trace is not a user-facing summary. Accept only summaries that
             # the desktop UI explicitly exposes (or marks public); never infer visibility.
@@ -225,13 +223,10 @@ def public_event(row, *, public_view=False):
         duration = p.get("duration_ms", p.get("durationMs"))
         if kind == "turn_completed" and type(duration) is int:
             d["durationMs"] = duration
-        text = tidy(
-            p.get("last_agent_message")
-            if kind == "turn_completed"
-            else p.get("message")
-            if kind == "turn_failed"
-            else ""
-        )
+        if kind == "turn_completed":
+            text = tidy(p.get("last_agent_message"), None)
+        elif kind == "turn_failed":
+            text = tidy(p.get("message"))
     event = {
         "kind": kind,
         "tier": KINDS[kind] if tier is None else tier,
@@ -341,18 +336,56 @@ def desktop_snapshot(path, end):
     return fields
 
 
+def rollout_event(line):
+    # Never decode response_item (private reasoning, tools, attachments).
+    types = ROW_TYPES.findall(line[:256])
+    if types and types[0] in (b"event_msg", b"turn_context"):
+        try:
+            return public_event(json.loads(line))
+        except (ValueError, TypeError, AttributeError):
+            pass
+
+
+def turn_prefix(path, start, rows):
+    """A large tool result may push the start of the current turn out of the initial tail."""
+    if not start or any(e["kind"] == "turn_started" for e in rows):
+        return []
+    turn = next((e["turn"] for e in rows if e["turn"]), "")
+    prefix = []
+    for line in reverse_lines(path, start):
+        types = ROW_TYPES.findall(line[:256])
+        if not types or types[0] != b"event_msg" or len(types) < 2:
+            continue
+        if types[1] != b"item_completed" and types[1].decode("ascii") not in BOUNDARIES:
+            continue
+        e = rollout_event(line)
+        if not e:
+            continue
+        if turn and e["turn"] and e["turn"] != turn:
+            break
+        if e["kind"] in ("turn_completed", "turn_interrupted", "turn_failed") and (prefix or turn):
+            break
+        turn = turn or e["turn"]
+        prefix.append(e)
+        if e["kind"] == "turn_started":
+            break
+    return prefix[::-1]
+
+
 def tail(path, offset, initial=512 * 1024, budget=1024 * 1024):
     """Commit only complete lines. Skip giant opaque lines without decoding/storing their bodies."""
     rows = []
     end = path.stat().st_size
+    first = offset is None or offset > end
     with path.open("rb") as f:
-        if offset is None or offset > end:
+        if first:
             n = max(0, end - initial)
-            f.seek(n)
+            f.seek(max(0, n - 1))
             if n:  # start on a line boundary without materializing a huge partial line
                 while (part := f.readline(65536)) and not part.endswith(b"\n"):
                     pass
             offset = f.tell()
+        start = offset
         f.seek(offset)
         stop = min(end, offset + budget)
         while f.tell() < stop:
@@ -367,13 +400,8 @@ def tail(path, offset, initial=512 * 1024, budget=1024 * 1024):
             if partial:
                 break
             offset = f.tell()
-            # response_item may contain private reasoning, tools, or attachments; never parse it.
-            if not re.search(rb'"type"\s*:\s*"(?:event_msg|turn_context)"', line[:192]):
-                continue
-            try:
-                e = public_event(json.loads(line))
-            except (ValueError, TypeError, AttributeError):
-                continue
-            if e:
+            if e := rollout_event(line):
                 rows.append(e)
+    if first:
+        rows = turn_prefix(path, start, rows) + rows
     return offset, rows

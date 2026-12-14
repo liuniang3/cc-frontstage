@@ -72,6 +72,8 @@ def test_both_official_clis_approval_wake_and_correction(tmp_path, monkeypatch):
                 assert fx.server.partial.is_set()
                 live = panel.locator('li[data-live=true]').filter(has_text='已核对导出')
                 expect(live).to_be_visible()
+                expect(panel.locator('[data-kind="user_message"]').first).to_contain_text('开始合成任务')
+                expect(panel.locator('.cxExpand').first).to_have_attribute('aria-expanded','false')
                 shots(pg, live, '双Agent-流式回复')
                 assert any('Codex 会话已创建' in c['prompt'] for c in lab.mock.calls)
                 assert not any('正在检查配置' in c['prompt'] for c in lab.mock.calls)
@@ -160,3 +162,184 @@ def test_browser_questions_and_handoff_states(tmp_path, monkeypatch):
                 br.close()
         finally:
             lab.close()
+
+
+def test_turn_pages_keep_prompts_live_replies_and_attention_visible(tmp_path, monkeypatch):
+    from uuid import uuid4
+    from test_codex_collab import transcript
+    from codex_app_events import event
+    name = '回合进度'
+    home = tmp_path / 'codex-turns'
+    tid = str(uuid4())
+    transcript(home, tid)
+    monkeypatch.setenv('CCFRONTSTAGE_QA_CODEX_HOME', str(home))
+    lab = Lab(tmp_path, os.getenv('INKHARBOR_TEST_EXE'))
+    try:
+        cid, base = init(lab, name)
+        op(lab, base, 'link', thread=tid)
+        snap = state(lab, base)
+        link = snap['links'][0]
+        events, live, forwarded = [], [], []
+        def add(kind, turn, text='', **data):
+            seq = len(events) + 1
+            events.append(dict(event(kind, turn, str(seq), text, data), seq=seq, at=time.time() - 192))
+            link['head'] = seq
+            return seq
+        for n in range(9):
+            t = str(n)
+            add('turn_started', t)
+            add('user_message', t, f'任务 {n}')
+            if n == 6:
+                add('turn_failed', t, '任务出错，检查目录')
+            elif n == 7:
+                add('turn_interrupted', t)
+            else:
+                add('final_answer', t, f'结果 {n}')
+                add('turn_completed', t, durationMs=2400000)
+        t = 'running'
+        add('turn_started', t)
+        add('user_message', t, '请核对文件')
+        add('plan', t, '检查步骤', steps=[{'step':str(i), 'status':'completed' if i<2 else 'pending'} for i in range(5)])
+        for i in range(64):
+            add('command', t, f'check {i}', exit=0, output='折叠的输出')
+        add('file_change', t, files=[{'path':'check.md'}])
+        add('web_search', t, '检查文档')
+        anchor = add('reasoning_summary', t, '仅公开摘要')
+        add('commentary', t, '正在**复查**。')
+        add('needs_attention', t, '需要用户批准操作')
+        live.extend([dict(event('command',t,'cmd','pytest -q',{'item':'cmd','output':'实时日志'}), live=True),
+                     dict(event('commentary',t,'msg','阶段**进度**',{'item':'msg'}), live=True)])
+        link.update(seen=anchor, state='running', turnId=t)
+        def read(route):
+            start = route.request.post_data_json['since']
+            route.fulfill(json={'events':events[start:], 'cursor':len(events), 'hasMore':False, 'live':live})
+        def forward(route):
+            forwarded.append(route.request.post_data_json['seq'])
+            route.fulfill(json={'queued':True})
+        with sync_playwright() as pw:
+            br = browser(pw); pg, errors = window(br, lab)
+            pg.route('**/codex/state',lambda route: route.fulfill(json=snap))
+            pg.route('**/codex/read',read); pg.route('**/codex/forward', forward)
+            panel = reveal(pg, name)
+            expect(panel.locator('.cxTurn')).to_have_count(8)
+            expect(panel.get_by_text('任务 0', exact=True)).to_have_count(0)
+            expect(panel.get_by_text('任务出错，检查目录')).to_be_visible()
+            expect(panel.locator('.cxExpand').filter(has_text='已中止')).to_have_count(1)
+            panel.get_by_role('button', name='显示较早记录', exact=False).click()
+            expect(panel.locator('.cxTurn')).to_have_count(10)
+            expect(panel.get_by_text('任务 0', exact=True)).to_be_visible()
+            turn = panel.locator('.cxTurn').last
+            expect(turn.locator('[data-kind=user_message]')).to_contain_text('请核对文件')
+            expect(turn.get_by_text('需要用户批准操作')).to_be_visible()
+            expect(turn.locator('[data-kind=commentary] strong')).to_have_text(['复查','进度'])
+            toggle = turn.locator('.cxExpand')
+            expect(toggle).to_contain_text('运行中 · 已用 3 分')
+            expect(toggle).to_contain_text('69 步 · 计划 2/5')
+            expect(toggle).to_contain_text('当前：pytest -q')
+            expect(turn.locator('.cxSteps')).to_have_count(0)
+            expect(turn.locator('.cxSeen')).to_be_visible()
+            toggle.click()
+            expect(turn.locator('.cxSteps .cxEvent')).to_have_count(69)
+            expect(turn.locator('.cxSteps .cxSeen')).to_be_visible()
+            expect(turn.locator('[data-kind=file_change]')).to_contain_text('check.md')
+            expect(turn.locator('.cxPlan li')).to_have_count(5)
+            turn.locator('[data-kind=command][data-live] summary').click()
+            expect(turn.get_by_text('实时日志')).to_be_visible()
+            with pg.expect_response('**/codex/forward'):
+                btn(turn, f'立即转给 Claude #{anchor}').click()
+            assert forwarded == [anchor]
+            toggle.click()
+            add('command', t, 'pytest -q', item='cmd', exit=0)
+            add('commentary', t, '阶段**进度**', item='msg')
+            live[:] = [dict(event('final_answer',t,'final','### 最终检查\n\n**通过**',{'item':'final'}),live=True)]
+            title = turn.locator('[data-kind=final_answer] h3')
+            expect(title).to_have_text('最终检查')
+            title.evaluate('e=>window.liveHeading=e')
+            add('final_answer', t, live[0]['text'], item='final')
+            add('turn_completed', t, durationMs=2400000)
+            link.update(state='completed',turnId='');live.clear()
+            expect(toggle).to_contain_text('已处理 40 分钟 · 69 步')
+            expect(title).to_have_count(1)
+            assert title.evaluate('e=>e===window.liveHeading')
+            expect(turn.locator('[data-live]')).to_have_count(0)
+            expect(turn.locator('.cxSteps')).to_have_count(0)
+            assert not errors
+            br.close()
+    finally:
+        lab.close()
+
+
+def test_codex_markdown_math_images_scoped_links_and_overflow(tmp_path, monkeypatch):
+    import base64
+    from uuid import uuid4
+    from test_attachments import PNG
+    from test_codex_collab import append, item, record, transcript
+    from test_reference_browser import add_rows
+    home = tmp_path / 'codex-markdown'
+    tid, mid, oid = (str(uuid4()) for _ in range(3))
+    p = transcript(home, tid)
+    monkeypatch.setenv('CCFRONTSTAGE_QA_CODEX_HOME', str(home))
+    lab = Lab(tmp_path, os.getenv('INKHARBOR_TEST_EXE'))
+    try:
+        name = '工作区排版'
+        cid, base = init(lab, name)
+        folder = lab.data / 'workspace'
+        image = folder / 'sample.png'
+        image.write_bytes(base64.b64decode(PNG))
+        (folder / 'checked.txt').write_text('fixture', 'utf8')
+        add_rows(lab, cid, [(mid, 'assistant', '验收附件')])
+        meta = {'outputs':[{'id':oid,'relative':'checked.txt','name':'checked.txt','canOpen':True}]}
+        with sqlite3.connect(lab.data / 'history.sqlite3') as db:
+            db.execute('update messages set meta=? where id=?', (json.dumps(meta), mid))
+        text = '\n\n'.join(['# 标题一','## 标题二','### 标题三','#### 标题四','1. 公式 $x^2$\n2. 预览',
+            '![样图一](sample.png) ![样图二](<' + image.as_posix() + '>) ![无效](../missing.png)',
+            '[外部文档](https://example.invalid/docs) [已登记](./checked.txt) [未登记](C:/elsewhere/not-registered.exe)',
+            f'[本机对话](ccfrontstage://session/{cid})', '`C:/' + 'verylong' * 40 + '.md`',
+            '|'+'|'.join(['列名']*12)+'|\n|'+'---|'*12+'\n|'+'内容|'*12, '表格下方。'])
+        append(p, record('task_started'), item('AgentMessage', phase='final_answer', text=text),
+               record('task_complete', last_agent_message=text))
+        op(lab,base,'link',thread=tid)
+        with sync_playwright() as pw:
+            br = browser(pw); pg, errors = window(br, lab)
+            opened = []
+            route = f'**/api/chats/{cid}/messages/{mid}/outputs/{oid}/*'
+            def capture(req):
+                opened.append((req.request.url.rsplit('/', 1)[-1],req.request.post_data_json))
+                req.fulfill(json={'ok':True})
+            pg.route(route, capture)
+            panel = reveal(pg, name)
+            pg.get_by_role('separator', name='调整右侧面板宽度').press('Home')
+            md = panel.locator('.cxMarkdown')
+            expect(md).to_have_count(1)
+            for i, px in enumerate(('14px','13px','12.5px','12px'), 1):
+                expect(md.locator(f'h{i}')).to_have_css('font-size', px)
+            expect(md.locator('.katex')).to_have_count(1)
+            expect(md.get_by_role('link')).to_have_count(1)
+            expect(md.get_by_role('link')).to_have_attribute('target','_blank')
+            expect(md.get_by_role('link')).to_have_attribute('href','https://example.invalid/docs')
+            expect(btn(md,'本机对话')).to_be_visible()
+            expect(md.get_by_text('[链接不可用：未登记]')).to_be_visible()
+            expect(md.locator('a[href=""]')).to_have_count(0)
+            with pg.expect_response(route):
+                btn(md,'已登记').click()
+            btn(md,'已登记').click(button='right')
+            with pg.expect_response(route):
+                pg.get_by_role('menuitem',name='在文件资源管理器中显示').click()
+            assert opened == [('open',{}),('reveal',{})]
+            thumb = btn(md,'预览图片：样图一')
+            thumb.scroll_into_view_if_needed()
+            expect(thumb.locator('img')).to_be_visible()
+            expect(md.get_by_text('[图片：无效]')).to_be_visible()
+            thumb.click(); dialog = pg.get_by_role('dialog', name='大图预览')
+            expect(dialog.get_by_role('img',name='样图一')).to_be_visible()
+            pg.keyboard.press('ArrowRight')
+            expect(dialog.get_by_role('img',name='样图二')).to_be_visible()
+            pg.keyboard.press('Escape')
+            table = md.get_by_role('region',name='表格横向滚动')
+            assert table.evaluate('e=>{e.scrollLeft=12;return e.scrollLeft>0}')
+            assert md.evaluate('e=>e.scrollWidth<=e.clientWidth+1')
+            assert panel.locator('.cxPanel').evaluate('e=>e.scrollWidth<=e.clientWidth+1')
+            assert not errors and not lab.mock.calls
+            br.close()
+    finally:
+        lab.close()

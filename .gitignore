@@ -68,6 +68,7 @@
 !/ui/dsh/HeroShell.module.css
 !/ui/dsh/InputBar.module.css
 !/ui/dsh/PanelDetails.module.css
+!/ui/dsh/ReplyMarkdown.jsx
 !/ui/dsh/Rows.module.css
 !/ui/dsh/SessionMenu.jsx
 !/ui/dsh/SessionRows.jsx
@@ -181,6 +182,7 @@ __pycache__/
 !/codex_journal.py
 !/codex_mcp.py
 !/ui/CodexPanel.jsx
+!/ui/CodexTimeline.jsx
 !/ui/codex-panel.css
 !/tests/test_codex_collab.py
 !/tests/test_codex_app.py

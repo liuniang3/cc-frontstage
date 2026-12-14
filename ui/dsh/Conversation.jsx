@@ -4,19 +4,15 @@ import { CodexReport } from "../CodexPanel.jsx";
  * ChatView flow/width, TurnNavigator ladder/preview and sticky Trajectory turns.
  * The only data source is CC Frontstage's projection of Claude Code stream-json.
  */
-import React, { createContext, memo, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
-import Markdown from "react-markdown";
-import remarkGfm from "remark-gfm";
-import rehypeKatex from "rehype-katex";
-import "katex/dist/katex.min.css";
-import { remarkReplyMath } from "./mathCompatibility.ts";
+import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { ReplyMarkdown, replyActions } from "./ReplyMarkdown.jsx";
 import { Archive, ArrowDown, ChevronDown, ChevronUp, Copy, FileText, FolderOpen, GitFork, Link2, Paperclip, Scan, X } from "lucide-react";
-import { parseRef, refParts, refUrlTransform, remarkInternalLinks, RefButton, uriFor } from "../references.jsx";
-import { ImageThumb, markdownImage, MessageImages, OutputPreview } from "../ImagePreview.jsx";
+import { refParts, uriFor } from "../references.jsx";
+import { MessageImages, OutputPreview } from "../ImagePreview.jsx";
 import { Activity } from "../Activity.jsx";
 import { ReplyUsage } from "../Metrics.jsx";
 import { QuestionHistory } from "../NativeQuestions.jsx";
-import { FileAction, outputAt } from "./FileAction.jsx";
+import { FileAction } from "./FileAction.jsx";
 import { accessName } from "../permissions.js";
 import shell from "./ConversationRoot.module.css";
 import chatCss from "./ChatView.module.css";
@@ -30,38 +26,7 @@ const labelDate = stamp => stamp ? new Date(stamp).toLocaleString("zh-CN", { hou
 const integer = n => Number.isInteger(n) ? n.toLocaleString("zh-CN") : "—";
 const duration = n => Number.isInteger(n) ? `${(n / 1000).toFixed(1)} 秒` : "—";
 const stateLabel = { running: "进行中", done: "完成", error: "失败", stopped: "已停止" };
-const ReplyLinks = createContext(null);
-const EMPTY_OUTPUTS = [];
 const TURN_PITCH = 24;
-const streamPlugins = [remarkGfm, remarkInternalLinks];
-const settledPlugins = [remarkGfm, remarkReplyMath, remarkInternalLinks];
-const mathRender = [[rehypeKatex, { trust: false, maxExpand: 500, maxSize: 32 }]];
-function ReplyLink({ href, children }) {
-  const { findOutput, refButton, outputButton } = useContext(ReplyLinks);
-  const reference = parseRef(href);
-  if (reference) return refButton(reference, children === href ? null : children);
-  const output = findOutput(href);
-  if (output) return outputButton(output, children);
-  return /^https?:\/\//i.test(href || "") ? <a href={href} target="_blank" rel="noreferrer noopener">{children}</a> : <span>{children}</span>;
-}
-const mdComponents = {
-  img: function ReplyImage({ src, alt }) {
-    const { chat } = useContext(ReplyLinks);
-    const image = markdownImage(chat, src, alt || "图片");
-    return image ? <ImageThumb image={image} className="markdownImage"/> : <span className="imagelabel">[图片：{alt || "不可用"}]</span>;
-  },
-  a: ReplyLink,
-  pre: ({ children }) => <pre tabIndex={0} aria-label="代码块">{children}</pre>,
-  table: ({ children }) => <div className="mdTableScroll" tabIndex={0} role="region" aria-label="表格横向滚动"><table>{children}</table></div>,
-};
-// Like DSH, defer TeX layout until the reply settles. Link actions read current
-// context separately so unrelated updates don't reparse settled replies.
-const ReplyMarkdown = memo(function ReplyMarkdown({ text, streaming, outputs, workspace }) {
-  return <div className="md"><Markdown remarkPlugins={streaming ? streamPlugins : settledPlugins}
-    rehypePlugins={streaming ? undefined : mathRender} skipHtml
-    urlTransform={(url, key) => key === "src" || key === "href" && outputAt(outputs, url, workspace) ? url : refUrlTransform(url, key)}
-    components={mdComponents}>{text}</Markdown></div>;
-});
 export function SessionTabs({ view, setView }) {
   const tabs = [["chat", "对话"], ["trajectory", "轨迹"]];
   return <div className={cx(shell.tabs, "dshViewTabs") }><div className={shell.viewTabs} role="tablist" aria-label="会话视图">
@@ -142,12 +107,8 @@ export function Transcript({ detail, anchor, jump, onLocated, notify, view, setV
             const reportAt = report ? text.lastIndexOf(report) : -1;
             const userText = reportAt < 0 ? text : (text.slice(0, reportAt) + text.slice(reportAt + report.length)).trimEnd();
             const reportOnly = !!report && !userText.trim();
-            const outputs = m.meta?.outputs || EMPTY_OUTPUTS;
-            const findOutput = href => outputAt(outputs, href, detail.workspace?.path);
-            const outputButton = (file, children) => <FileAction key={file.id} file={file}
-              open={() => onOutput(detail.id, m.id, file, "open")}
-              context={e => onOutputMenu(e, detail.id, m.id, file)}>{children}</FileAction>;
-            const refButton = (reference, label, key) => <RefButton key={key} reference={reference} title={titles.get(reference.cid)} open={() => onOpenRef(reference, m.id)}>{label}</RefButton>;
+            const links = replyActions({ detail, titles, onOpenRef, onOutput, onOutputMenu }, m);
+            const { outputs, refButton, outputButton } = links;
             return <article className={cx("msg", user ? "fromUser" : "fromClaude", focused && "refTarget")} key={m.id}
               data-message-id={m.id} data-reply-for={m.meta?.replyTo} data-image-gallery tabIndex={-1} ref={el => { if (el) elements.current.set(m.id, el); else elements.current.delete(m.id); }}>
               <div className="msgAuthor">{user ? <span className="person">{reportOnly ? "C" : "你"}</span> : <Mark small />}<b>{user ? (reportOnly ? "Codex" : "你") : (m.meta?.slash || m.meta?.skill) ? `Claude Code · /${m.meta.slash || m.meta.skill}` : "Claude"}</b>
@@ -159,9 +120,7 @@ export function Transcript({ detail, anchor, jump, onLocated, notify, view, setV
               </div>
               {!!m.meta?.tools?.length && <details className="dshProcess"><summary>CLI 工具 · {m.meta.tools.length} 次</summary><ul>{m.meta.tools.map((name, i) => <li key={i}>{name}</li>)}</ul></details>}
               {user ? <>{!reportOnly && <div className="userbody">{refParts(userText).map((part, i) => part.uri ? refButton(part, null, i) : part.text)}</div>}{report && <CodexReport body={report}/>}</> :
-                <ReplyLinks.Provider value={{ findOutput, refButton, outputButton, chat: detail.id }}>
-                  <ReplyMarkdown text={text} streaming={m.state === "running"} outputs={outputs} workspace={detail.workspace?.path} />
-                </ReplyLinks.Provider>}
+                <ReplyMarkdown text={text} streaming={m.state === "running"} links={links} />}
               {!!outputs.length && <div className="dshOutputFiles" aria-label="生成文件">{outputs.map(file => <div className="previewOutputCard" key={file.id}>
                 {outputButton(file)}<OutputPreview chat={detail.id} mid={m.id} file={file}/>
               </div>)}</div>}

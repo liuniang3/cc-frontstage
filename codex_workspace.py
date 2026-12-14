@@ -109,8 +109,8 @@ class Workspace:
                 return []
             rows = []
             for item, e in live['items'].items():
-                text = tidy(e['text'], 120000)
-                rows.append(event(e['kind'], e['turn'], item, text, e['data'].copy()) | {'live': True})
+                text = tidy(e['text'], None)
+                rows.append(event(e['kind'], e['turn'], item, text, {**e['data'], 'item': item}) | {'live': True})
             return rows
 
     def check_full(self, tid, effective):
@@ -469,7 +469,7 @@ class Workspace:
                 iid = item.get('id')
                 if m == 'item/started':
                     e = item_event(item, turn)
-                    if e and e['kind'] in ('commentary', 'final_answer', 'file_change', 'command', 'plan'):
+                    if e and e['kind'] in ('commentary', 'final_answer', 'file_change', 'command', 'plan', 'web_search'):
                         live['items'][iid] = e
                 else:
                     live['items'].pop(iid, None)
@@ -482,7 +482,9 @@ class Workspace:
                 if m == 'item/reasoning/summaryTextDelta' and p['summaryIndex'] != e['data'].get('summaryIndex', 0):
                     e['data']['summaryIndex'] = p['summaryIndex']
                     e['text'] += '\n\n'
-                e['text'] = (e['text'] + p['delta'])[:120000]
+                e['text'] += p['delta']
+                if e['kind'] not in ('commentary', 'final_answer'):
+                    e['text'] = e['text'][:120000]
             elif m == 'item/commandExecution/outputDelta':
                 if e := live['items'].get(p['itemId']):
                     d = e['data']

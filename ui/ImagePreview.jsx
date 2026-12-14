@@ -52,7 +52,7 @@ function useSource(item, visible = true) {
   return item?.src ? { url: item.src } : loaded?.path === path ? loaded || {} : {};
 }
 
-export function ImageThumb({ image, className = "" }) {
+export function ImageThumb({ image, className = "", unavailable }) {
   const viewer = useContext(ViewerContext);
   const button = useRef(null);
   const [visible, setVisible] = useState(false);
@@ -67,6 +67,7 @@ export function ImageThumb({ image, className = "" }) {
     return () => observer.disconnect();
   }, [image?.path, visible]);
   if (!image) return null;
+  if (unavailable && (error || (url && failed === url))) return unavailable;
   const name = image.name || "图片";
   return <button type="button" className={`imageThumb ${className}`} aria-label={`预览图片：${name}`} title={name}
     ref={node => { button.current = node; if (node) buttons.set(node, image); }} data-image-thumb

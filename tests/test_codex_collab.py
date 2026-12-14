@@ -149,8 +149,8 @@ def test_desktop_status_backfills_unchanged_large_rollout_and_tracks_live_settin
         row = x.work.present(x.db.links(cid))[0]
         assert (row["title"], row["state"], row["model"], row["effort"]) == ("工作区检查", "running", "current", "max")
         assert row["usage"]["last"] == {"totalTokens": 12700, "cachedInputTokens": 5300}
-        assert row["usage"]["modelContextWindow"] == 200000 and row["head"] == 0
-        assert not x.db.read(cid, tid, full=True)["events"]
+        assert row["usage"]["modelContextWindow"] == 200000 and row["head"] == 1
+        assert [e["kind"] for e in x.db.read(cid, tid, full=True)["events"]] == ["turn_started"]
     check()
     # Simulate a 1.13.1 link already at EOF. The first refresh alone repairs it.
     x.db.update_thread(tid, title=tid, model="", effort="", usage="{}", state="completed")
@@ -169,6 +169,34 @@ def test_desktop_status_backfills_unchanged_large_rollout_and_tracks_live_settin
     append(p, context)
     x.refresh({"id": tid})
     assert x.db.thread(tid)["model"] == "managed"
+    desk.store.db.close()
+
+
+def test_link_mid_turn_recovers_commentary_across_large_tools_without_replaying(tmp_path):
+    tid = str(uuid.uuid4())
+    p = transcript(tmp_path, tid)
+    append(p, record("task_complete", turn="previous", last_agent_message="older"), record("task_started"))
+    for i in range(3):
+        append(p, item("AgentMessage", phase="commentary", content=[{"type":"Text", "text":f"阶段 {i}"}]),
+               item("CommandExecution", command=f"check {i}", exit_code=0))
+    # None of the six events are in the initial 512 KiB. Do not project the opaque line.
+    append(p, {"type":"response_item", "payload":{"opaque":"z" * 1400000}})
+    desk = SimpleNamespace(root=tmp_path, store=Store(tmp_path / "db"))
+    cid = desk.store.create()
+    x = Collaboration(desk, home=tmp_path)
+    x.db.enable(cid, True)
+    x.link_thread(cid, tid, tid)
+    before = x.db.read(cid, tid, full=True)
+    assert [e["text"] for e in before["events"]] == ["", "阶段 0", "check 0", "阶段 1", "check 1", "阶段 2", "check 2"]
+    assert x.db.prepare(cid, cause="user") is None and x.db.links(cid)[0]["seen"] == 7
+    long_text = "**正文**\n\n" * 500 + "结尾"
+    append(p, item("AgentMessage", phase="final_answer", text=long_text), record("task_complete", last_agent_message=long_text))
+    x.refresh({"id": tid})
+    end = x.db.read(cid, tid, since=before["cursor"], full=True)
+    assert [e["text"] for e in end["events"]] == [long_text, ""]
+    assert public_event(record("task_complete", last_agent_message=long_text))["text"] == long_text
+    batch = x.db.prepare(cid)
+    assert batch["ranges"][tid] == [8, 9] and "阶段 0" not in batch["body"] and len(batch["body"]) < 500
     desk.store.db.close()
 
 
@@ -389,7 +417,17 @@ def test_browser_optin_link_timeline_policy_and_report(tmp_path, monkeypatch):
                 expect(status).to_contain_text("运行中")
                 expect(status).to_contain_text("示例模型 · 低")
                 expect(status).to_contain_text("上下文 25.0%")
+                expand = cx.locator(".cxExpand")
+                expect(expand).to_have_attribute("aria-expanded", "false")
+                expect(expand).to_contain_text("2 步")
+                expect(cx.locator('[data-kind="command"]')).to_have_count(0)
+                expect(cx.locator(".cxSeen")).to_be_visible()
+                expand.click()
                 expect(cx.locator(".cxMarkdown ol li").first).to_have_css("display", "list-item")
+                expect(cx.locator('[data-kind="command"] summary')).to_contain_text("pytest -q")
+                expect(cx.locator('[data-kind="command"] button')).to_have_accessible_name("立即转给 Claude #4")
+                expect(cx.locator(".cxSeen")).to_have_count(1)
+                expand.click()
                 expect(cx.locator('[data-kind="context"],[data-kind="token_usage"]')).to_have_count(0)
                 assert not lab.mock.calls
                 mode = cx.get_by_label("关注策略", exact=True)
@@ -429,9 +467,9 @@ def test_browser_optin_link_timeline_policy_and_report(tmp_path, monkeypatch):
                     ),
                 )
                 expect(status).to_contain_text("已完成")
-                done = cx.locator('[data-kind="turn_completed"]')
-                expect(done.locator("strong")).to_have_text("四项测试通过")
-                expect(done).to_contain_text("12.5 秒")
+                expect(cx.locator('[data-kind="turn_completed"],[data-kind="turn_started"]')).to_have_count(0)
+                expect(cx.locator('[data-kind="final_answer"] strong')).to_have_text("四项测试通过")
+                expect(expand).to_contain_text("已处理 12.5 秒")
                 wait_for(
                     lambda: any(
                         m["meta"].get("codexReport")

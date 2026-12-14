@@ -28,7 +28,7 @@ def item_event(item, turn):
         if item.get('phase') not in (None, 'commentary', 'final_answer'):
             return
         k = 'commentary' if item.get('phase') == 'commentary' else 'final_answer'
-        return event(k, turn, key, tidy(item.get('text'), 120000), d)
+        return event(k, turn, key, tidy(item.get('text'), None), d)
     if kind == 'reasoning':
         text = '\n\n'.join(x for x in item.get('summary', []) if isinstance(x, str))
         return event('reasoning_summary', turn, key, tidy(text, 16000), d) if text else None
@@ -38,6 +38,8 @@ def item_event(item, turn):
         d.update(exit=item.get('exitCode'), durationMs=item.get('durationMs'), status=item.get('status'),
                  output=tidy(item.get('aggregatedOutput'), 4000))
         return event('command', turn, key, tidy(item.get('command'), 1500), d)
+    if kind == 'webSearch':
+        return event('web_search', turn, key, tidy(item.get('query'), 350), d)
     if kind == 'fileChange':
         changes = [{'path': tidy(i.get('path'), 512), 'kind': (i.get('kind') or {}).get('type')}
                    for i in item.get('changes', [])]

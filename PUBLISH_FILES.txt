@@ -104,6 +104,7 @@ tests/test_turn_recovery.py
 tests/test_updater.py
 ui/Activity.jsx
 ui/CodexPanel.jsx
+ui/CodexTimeline.jsx
 ui/ComposerTools.jsx
 ui/ImagePreview.jsx
 ui/Metrics.jsx
@@ -122,6 +123,7 @@ ui/dsh/HeaderLeadingControls.module.css
 ui/dsh/HeroShell.module.css
 ui/dsh/InputBar.module.css
 ui/dsh/PanelDetails.module.css
+ui/dsh/ReplyMarkdown.jsx
 ui/dsh/Rows.module.css
 ui/dsh/SessionMenu.jsx
 ui/dsh/SessionRows.jsx

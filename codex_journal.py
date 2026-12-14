@@ -213,16 +213,19 @@ class Journal:
 
     def read(self, cid, tid, since=0, full=False, outputs=False):
         tid = self.linked(cid, tid)
+        # Snapshot the cursor first: an event appended during a read belongs to the next page.
+        head = self.get("select head from cx_threads where id=?", (tid,))[0]["head"]
+        extra = ",at" if outputs else ""
         rows = self.get(
-            "select seq,kind,title,tier,text,data,turn,ts from cx_visible where thread=? and seq>? and tier>=? order by seq limit 150",
-            (tid, int(since), 0 if full else 1),
+            f"select seq,kind,title,tier,text,data,turn,ts{extra} from cx_visible "
+            "where thread=? and seq>? and seq<=? and tier>=? order by seq limit 150",
+            (tid, int(since), head, 0 if full else 1),
         )
         rows = [self.completion(tid, r["seq"], decoded(r)) for r in rows]
         last = rows[-1]["seq"] if rows else int(since)
         if not outputs:
             for r in rows:
                 r["data"].pop("output", None)
-        head = self.get("select head from cx_threads where id=?", (tid,))[0]["head"]
         return {
             "events": rows,
             "cursor": last if len(rows) == 150 else head,

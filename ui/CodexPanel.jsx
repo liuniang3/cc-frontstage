@@ -1,6 +1,6 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
-import Markdown from 'react-markdown';
-import remarkGfm from 'remark-gfm';
+import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { CodexTimeline } from './CodexTimeline.jsx';
+import { replyActions } from './dsh/ReplyMarkdown.jsx';
 import { Activity, ArrowUpRight, CircleDot, GitBranch, Link2, Plus, Radio, Send, Square, Unplug } from 'lucide-react';
 import { NativeQuestions } from './NativeQuestions.jsx';
 import './codex-panel.css';
@@ -13,7 +13,6 @@ const approval = { 'untrusted':'未受信任的操作需审批', 'on-request':'�
 const efforts = { minimal:'最低', low:'低', medium:'中', high:'高', xhigh:'超高', max:'最高' };
 const decisions = { accept:'批准一次', acceptForSession:'在本会话批准', decline:'拒绝', cancel:'拒绝并中断' };
 const actionStates = { confirm:'待用户确认', queued:'待处理', claimed:'等待 Codex 确认', failed:'未执行', unknown:'结果未知 · 不会自动重发' };
-const stepStates = { completed:'完成', inProgress:'进行中', pending:'待处理' };
 const fmt = v => Number.isFinite(v) ? v.toLocaleString() : '–';
 const questionDrafts = new Map();
 const deferredQuestions = new Set();
@@ -61,25 +60,6 @@ function ThreadStatus({link}) {
   </div>;
 }
 
-function EventRow({row, forward}) {
-  const { kind, text, data = {} } = row;
-  const command = kind === 'command';
-  return <li data-tier={row.tier} data-kind={kind} data-live={row.live || undefined}><span className="cxDot"/>
-    <div className="cxEventBody"><div className="cxEventHead"><b>{row.title}</b>{row.live ? <small className="cxLive">实时</small> : <small>#{row.seq}</small>}
-      {kind === 'turn_completed' && data.durationMs != null && <small>{(data.durationMs / 1000).toLocaleString('zh-CN', {maximumFractionDigits: 2})} 秒</small>}
-      {!!row.seq && <button type="button" onClick={() => forward(row.seq)} aria-label={`立即转给 Claude #${row.seq}`} title="立即转给 Claude"><Send size={12}/></button>}
-    </div>
-    {command ? <details><summary>{text || '查看命令'}{data.status && row.live ? ' · 运行中' : ''}</summary><pre>{data.output || text}</pre></details>
-      : kind === 'reasoning_summary' ? <details open={row.live || undefined}><summary>查看推理摘要</summary><p>{text}</p></details>
-      : ['final_answer', 'commentary', 'plan', 'turn_completed'].includes(kind) && text ? <div className="md cxMarkdown"><Markdown remarkPlugins={[remarkGfm]} skipHtml components={{ img: ({alt}) => alt || '' }}>{text}</Markdown></div>
-      : text && <p>{text}</p>}
-    {data.steps?.length > 0 && <ol className="cxPlan">{data.steps.map((i, j) => <li key={j}><small>{stepStates[i.status] || i.status}</small> {i.step}</li>)}</ol>}
-    {data.files?.length > 0 && <ul className="cxFiles">{data.files.map((i, j) => <li key={j}><code>{i.path}</code></li>)}</ul>}
-    {data.exit != null && <small>退出码 {data.exit}{data.durationMs != null && ` · ${data.durationMs} ms`}</small>}
-    {!command && data.output && <details><summary>{kind === 'diff' ? '查看 diff 节选' : '输出节选'}</summary><pre>{data.output}</pre></details>}
-    </div></li>;
-}
-
 function RequestDialog({ request: q, link, Dialog, onReply, close, busy, error, waiting }) {
   const [draft, setDraft] = useState(() => questionDrafts.get(q.id));
   const input = useMemo(() => JSON.stringify({questions: (q.questions || []).map(r => ({...r, freeform: r.isOther || !r.options.length}))}), [q]);
@@ -95,12 +75,14 @@ function RequestDialog({ request: q, link, Dialog, onReply, close, busy, error, 
   </Dialog>;
 }
 
-export function CodexPanel({cid, api, notify, Dialog}) {
+export function CodexPanel({cid, api, notify, Dialog, detail, titles, onOpenRef, onOutput, onOutputMenu}) {
+  const links = useMemo(() => replyActions({ detail, titles, onOpenRef, onOutput, onOutputMenu }),
+    [detail, titles, onOpenRef, onOutput, onOutputMenu]);
   const base = `chats/${cid}/codex/`;
   const [status, setStatus] = useState(null), [choice, select] = useState(''), [query, setQuery] = useState(''), [found, setFound] = useState(null), [target, setTarget] = useState(null);
   const [form, setForm] = useState(null), [models, setModels] = useState([]), [pendingId, setPendingId] = useState(''), [confirmation, setConfirmation] = useState(null);
   const [enableIntent, setEnableIntent] = useState(null);
-  const [busy, setBusy] = useState(''), [fault, setFault] = useState(''), [flash, refresh] = useState(0), [custom, setCustom] = useState(null), [older, setOlder] = useState(false);
+  const [busy, setBusy] = useState(''), [fault, setFault] = useState(''), [flash, refresh] = useState(0), [custom, setCustom] = useState(null);
   const [page, setPage] = useState({ tid:'', events:[], live:[] });
   const scroller = useRef(null), stick = useRef(true), submitting = useRef(false), known = useRef(new Set());
   const link = status?.links.find(r => r.id === choice) || status?.links.at(-1);
@@ -126,7 +108,7 @@ export function CodexPanel({cid, api, notify, Dialog}) {
   }, [cid, moving, flash]);
 
   useEffect(() => {
-    setDraft(composers.get(tid) || ''); setCustom(null); setOlder(false); stick.current = true;
+    setDraft(composers.get(tid) || ''); setCustom(null); stick.current = true;
     setPage({tid, events:[], live:[]});
     if (!tid) return;
     const ctrl = new AbortController(); let timer, cursor = 0, events = [], livePreview = '';
@@ -136,8 +118,9 @@ export function CodexPanel({cid, api, notify, Dialog}) {
         if (ctrl.signal.aborted) return;
         cursor = r.cursor;
         const preview = JSON.stringify(r.live);
-        if (r.events.length || preview !== livePreview) {
-          events = [...events, ...r.events]; livePreview = preview; setPage({tid, events, live:r.live});
+        if (r.events.length) events = events.concat(r.events);
+        if (!r.hasMore && (r.events.length || preview !== livePreview)) {
+          livePreview = preview; setPage({tid, events, live:r.live});
         }
         timer = setTimeout(tick, r.hasMore ? 0 : r.live.length || r.events.length ? 250 : 700);
       } catch (_) { if (!ctrl.signal.aborted) timer = setTimeout(tick, 900); }
@@ -155,7 +138,7 @@ export function CodexPanel({cid, api, notify, Dialog}) {
     known.current = now;
     if (!pendingId || !now.has(pendingId)) setPendingId(status.requests.find(q => !q.sending && !deferredQuestions.has(q.id))?.id || '');
   }, [status, pendingId]);
-  useEffect(() => {if (stick.current && scroller.current) scroller.current.scrollTop = scroller.current.scrollHeight}, [page, tid]);
+  useLayoutEffect(() => {if (stick.current && scroller.current) scroller.current.scrollTop = scroller.current.scrollHeight}, [page, tid]);
   useEffect(() => {
     if (!status?.enabled || models.length) return;
     const ctrl = new AbortController();
@@ -189,9 +172,6 @@ export function CodexPanel({cid, api, notify, Dialog}) {
   const requestLink = status?.links.find(x => x.id === request?.thread);
   const saveSettings = (k, v, confirm = false) => act('settings', {thread:tid, ...link.options, [k]:v, confirmFullAccess:confirm});
   if (!status) return <div className="cxPanel"><p>正在加载 Codex 工作区…</p></div>;
-  const visible = older ? pageEvents : pageEvents.slice(-60);
-  const divider = visible.findLast(x => x.seq <= (link?.seen || 0))?.seq;
-  const currentPlan = pageEvents.findLast(r => r.kind==='plan' && r.data.steps?.length);
   return <section className="cxWorkspace" aria-label="Codex 工作区">
     {enabled && link && <ThreadStatus link={link}/>}
     <div className="cxPanel" ref={scroller} onScroll={e => {const x=e.currentTarget; stick.current=x.scrollHeight-x.clientHeight-x.scrollTop < 40}}>
@@ -246,15 +226,8 @@ export function CodexPanel({cid, api, notify, Dialog}) {
           </details>}
           <div className="cxTools"><Choice label="关注策略" value={custom===null?link.policy:'custom'} items={{...policies,[link.policy]:policies[link.policy] || link.policy,custom:'自定义检查点或关键词…'}} first="选择策略" change={v=>v==='custom'?setCustom(link.policy):v&&act('watch',{thread:tid,policy:v})}/></div>
           {custom!==null && <form className="cxTools" onSubmit={async e=>{e.preventDefault();if(await act('watch',{thread:tid,policy:custom}))setCustom(null)}}><input value={custom} onChange={e=>setCustom(e.target.value)}/><button>应用</button><button type="button" onClick={()=>setCustom(null)}>取消</button></form>}
-          {currentPlan && <details className="cxSetup"><summary>当前计划 · {currentPlan.data.steps.filter(s=>s.status==='completed').length}/{currentPlan.data.steps.length}</summary>
-            <ol className="cxPlan">{currentPlan.data.steps.map((s,i)=><li key={i}><small>{stepStates[s.status] || s.status}</small> {s.step}</li>)}</ol>
-          </details>}
-          <div className="cxTrackTitle"><b>活动时间线</b><small>已交付 #{link.seen} / 最新 #{link.head}</small></div>
-          {pageEvents.length>60 && <button onClick={()=>{stick.current=false;setOlder(!older)}}>{older?'收起较早记录':'显示较早记录'}</button>}
-          <ol className="cxTimeline">{visible.map(row=><React.Fragment key={row.seq}><EventRow row={row} forward={seq=>act('forward',{thread:tid,seq})}/>{row.seq===divider&&<li className="cxSeen">Claude 已看到这里</li>}</React.Fragment>)}
-            {liveEvents.map(row=><EventRow row={row} key={row.key}/>)}
-          </ol>
-          {!visible.length && !liveEvents.length && <p className="cxEmpty">还没有 Codex 消息。</p>}
+          <CodexTimeline key={tid} link={link} events={pageEvents} live={liveEvents} links={links}
+            forward={seq => act('forward', {thread:tid, seq})} onBrowse={() => {stick.current = false}}/>
           <button type="button" className="cxUnlink" onClick={async()=>{if(await act('unlink',{thread:tid}))select('')}}><Unplug size={13}/>取消关联</button>
         </>}
       </>}
