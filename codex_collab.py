@@ -1,4 +1,4 @@
-"""Opt-in Codex collaboration for desktop-visible chats; the CLI remains the only Claude writer."""
+"""Opt-in Claude/Codex coordination and delivery of public progress summaries."""
 
 import hmac
 import json
@@ -9,45 +9,17 @@ import threading
 import time
 from pathlib import Path
 from uuid import uuid4
-from codex_desktop import (
-    PairedTools,
-    desktop_index,
-    open_desktop,
-    watch_directory,
-    DesktopPresence,
-)
-from codex_events import ident, locate, tail, tidy, public_event, LABELS
+
+from codex_app_events import event
+from codex_app_server import Disconnected
+from codex_desktop import desktop_index, open_desktop, watch_directory, DesktopPresence
+from codex_events import ident, locate, tail, tidy, LABELS, SENSITIVE
 from codex_journal import Journal, policy
+from codex_workspace import Workspace, options
 from engine import Problem
 
-TOOLS = (
-    "codex_threads",
-    "codex_link",
-    "codex_send",
-    "codex_read",
-    "codex_watch",
-    "codex_open",
-    "codex_status",
-)
-
-
-def projected(page):
-    for turn in page.get("turns", []):
-        for item in turn.get("items", []):
-            event = public_event(
-                {
-                    "type": "event_msg",
-                    "timestamp": item.get("timestamp") or "",
-                    "payload": {
-                        "type": "item_completed",
-                        "turn_id": turn.get("id"),
-                        "item": item,
-                    },
-                },
-                public_view=True,
-            )
-            if event:
-                yield event
+TOOLS = ("codex_threads", "codex_create", "codex_link", "codex_send", "codex_interrupt",
+         "codex_read", "codex_watch", "codex_open", "codex_status")
 
 
 def writer_command(flag, path):
@@ -64,33 +36,29 @@ def writer_command(flag, path):
 
 
 class Collaboration:
-    def __init__(self, desk, *, home=None, bridge=None, clock=time.time):
+    def __init__(self, desk, *, home=None, clock=time.time, workspace=Workspace):
         self.desk = desk
         self.db = Journal(desk.store)
         self.home = Path(home or os.getenv("CODEX_HOME") or Path.home() / ".codex")
         self.home_root = desk.root / "codex-collaboration"
         self.clock = clock
-        self.bridge = bridge or PairedTools(os.getenv("CCFRONTSTAGE_CODEX_BRIDGE"))
         self.stop = threading.Event()
         self.ready = threading.Event()
+        self.actions = threading.Event()
         self.workers = []
         self.locks = {}
         self.guard = threading.RLock()
         self.tokens = {}
         self.endpoint = None
-        self.last_peer = 0
         self.last_clean = 0
         self.last_search = {}
-        self.peer_path = self.home_root / "desktop-relay.json"
-        self.peer_active = False
         self.holds = {}
         self.pending_state = {}
         self.presence = DesktopPresence()
+        self.work = workspace(self)
 
     def bind(self, port):
         self.endpoint = f"http://127.0.0.1:{port}"
-        if self.peer_path.is_file():
-            self.peer_config()
         if self.db.get("select 1 from cx_chats where enabled limit 1"):
             self.start()
 
@@ -99,12 +67,8 @@ class Collaboration:
             if self.workers:
                 self.ready.set()
                 return
-            for fn in (
-                self.loop,
-                self.poll_tools,
-                self.send_tools,
-                lambda: watch_directory(self.home / "sessions", self.stop, self.ready),
-            ):
+            for fn in (self.loop, self.work_loop, self.action_loop,
+                       lambda: watch_directory(self.home / "sessions", self.stop, self.ready)):
                 t = threading.Thread(target=fn, daemon=True)
                 self.workers.append(t)
                 t.start()
@@ -116,6 +80,8 @@ class Collaboration:
     def shutdown(self):
         self.stop.set()
         self.ready.set()
+        self.actions.set()
+        self.work.app.close()
         for t in self.workers:
             if t is not threading.current_thread():
                 t.join(2)
@@ -163,48 +129,16 @@ class Collaboration:
             f.write(raw)
         os.replace(tmp, path)
 
-    def peer_config(self):
-        with self.guard:
-            token = self.tokens.setdefault("peer", secrets.token_urlsafe(32))
-            self.put_file(
-                self.peer_path,
-                {
-                    "url": self.endpoint + "/frontstage/codex/peer",
-                    "cap": token,
-                    "peer": True,
-                },
-            )
-            self.peer_active = True
-            return writer_command("--frontstage-codex-mcp", self.peer_path)
-
     def authorized(self, cid, provided):
-        with self.guard:
-            token = self.tokens.get(cid)
-        return bool(
-            token
-            and hmac.compare_digest(("Bearer " + token).encode(), provided.encode())
-            and (cid == "peer" or self.db.enabled(cid))
-        )
+        expected = self.tokens.get(cid)
+        return bool(expected and hmac.compare_digest(provided.encode(), ("Bearer " + expected).encode()))
 
-    def list_threads(self, query=""):
-        if "list_threads" in self.bridge.discover():
-            try:
-                r = self.bridge.call("list_threads", {"limit": 50})
-                return [
-                    {"id": ident(x["id"]), "title": tidy(x.get("title"), 160)}
-                    for x in r.get("pinnedThreads", []) + r.get("threads", [])
-                    if query.casefold() in (x.get("title") or "").casefold()
-                ]
-            except (OSError, KeyError, Problem):
-                pass
-        return desktop_index(self.home, query)
-
-    def list_actions(self, cid):
-        rows = self.db.get(
-            "select id,kind,thread,args,state from cx_actions where chat=? and state not in ('dismissed','done') order by at",
-            (cid,),
-        )
-        return [{**r, "args": json.loads(r["args"])} for r in rows]
+    def list_threads(self, cid, query=""):
+        linked = {r['id']: r for r in self.work.present(self.db.links(cid))}
+        rows = [r for r in linked.values() if query.casefold() in (r['title'] + ' ' + r['id']).casefold()]
+        rows += [{**r, 'origin': 'desktop', 'ownership': 'desktop'} for r in desktop_index(self.home, query)
+                 if r['id'] not in linked and not self.db.get("select 1 from cx_threads where id=? and origin='frontstage'", (r['id'],))]
+        return rows
 
     def decorate(self, cid, messages):
         targets = [
@@ -234,327 +168,262 @@ class Collaboration:
         }
 
     def panel(self, cid):
-        flags = self.db.get("select enabled,focus from cx_chats where chat=?", (cid,))
-        links = self.db.links(cid)
-        peer = time.monotonic() - self.last_peer < 90 if self.last_peer else False
+        enabled = self.db.enabled(cid)
+        links = self.work.present(self.db.links(cid)) if enabled else []
+        flags = self.db.get("select focus from cx_chats where chat=?", (cid,))
+        actions = self.db.get("select id,kind,thread,args,state,error from cx_actions where chat=? and state in ('confirm','queued','claimed','unknown','failed') order by at", (cid,)) if enabled else []
         return {
-            "enabled": bool(flags and flags[0]["enabled"]),
-            "focus": flags[0]["focus"] if flags else 0,
-            "links": links,
-            "actions": self.list_actions(cid),
-            "provider": bool(self.bridge.names),
-            "desktopRunning": self.presence.get(),
-            "relay": peer,
-            "unknown": self.db.get(
-                "select id from cx_batches where chat=? and state='unknown'", (cid,)
-            ),
-            "receipts": self.db.get(
-                "select id,state,kind,thread from cx_actions where chat=? order by at desc limit 20",
-                (cid,),
-            ),
-            "pending": sum(
-                1
-                for l in links
-                if l["head"] > l["seen"]
-                and self.db.get(
-                    "select 1 from cx_events where thread=? and seq>? and tier>=1 limit 1",
-                    (l["id"], l["seen"]),
-                )
-            ),
+            'enabled': enabled, 'focus': flags[0]['focus'] if flags else 0, 'links': links,
+            'actions': [{**r, 'args': json.loads(r['args'])} for r in actions],
+            'requests': self.work.pending({r['id'] for r in links}),
+            'cli': self.work.app.info(), 'desktopRunning': self.presence.get(),
+            'fullAccessConfirmed': bool(self.desk.store.preference('fullAccessConfirmed')),
+            'project': self.project(cid),
+            'unknown': self.db.get("select id from cx_batches where chat=? and state='unknown'", (cid,)),
+            'receipts': self.db.get("select id,state,kind,thread,error from cx_actions where chat=? order by at desc limit 20", (cid,)),
+            'pending': self.pending_counts().get(cid, 0),
         }
 
-    def tool(self, cid, name, args):
+    def project(self, cid):
+        store = self.desk.store
+        project = store.project(store.chat(cid)['project']) or {}
+        return str(project.get('path') or getattr(self.desk, 'workspace', self.desk.root))
+
+    def create_request(self, cid, args, *, human=False):
+        raw_title, raw_project = args.get('title') or 'Codex 会话', args.get('project') or self.project(cid)
+        title, project = tidy(raw_title, 160), tidy(raw_project, 4000)
+        opts = options({**args, 'effort': args.get('effort') or args.get('thinking')})
+        if not human:
+            opts = {k: v for k, v in opts.items() if k in ('model', 'effort')}
+        elif opts.get('sandbox') == 'danger-full-access':
+            self.work.confirm_full(args.get('confirmFullAccess') is True)
+        r = self.db.action(cid, 'create', '', {'title': title, 'project': project, **opts, **({'notify': True} if not human else {})},
+                           args.get('requestId') or (uuid4().hex if human else None), not human)
+        self.actions.set()
+        return r
+
+    def tool(self, cid, name, a):
         if not self.db.enabled(cid) or name not in TOOLS:
-            raise Problem("此会话未启用 Codex 协作。", 403)
+            raise Problem('此会话未启用 Codex 协作。', 403)
         self.db.focus(cid)
         self.desk.index_changed()
-        a = args
-        tid = a.get("thread") or a.get("threadId")
-        if name == "codex_threads":
-            return {"threads": self.list_threads(str(a.get("query") or ""))}
-        if name == "codex_status":
-            return self.panel(cid)
-        if name == "codex_link":
-            if isinstance(a.get("create"), dict):
-                c = a["create"]
-                params = {
-                    k: tidy(c.get(k), 12000 if k == "prompt" else 400)
-                    for k in ("title", "prompt", "project", "model", "thinking")
-                }
-                return self.db.action(
-                    cid, "create", "", params, a.get("requestId"), True
-                )
+        tid = a.get('thread') or a.get('threadId')
+        if name == 'codex_threads':
+            return {'threads': self.list_threads(cid, str(a.get('query') or ''))}
+        if name == 'codex_status':
+            # Do not expose approval contents or user answers to Claude.
+            status = self.panel(cid)
+            status['requests'] = [{k: q[k] for k in ('thread', 'kind', 'title')} for q in status['requests']]
+            status.pop('fullAccessConfirmed', None)
+            return status
+        if name == 'codex_create':
+            return self.create_request(cid, a)
+        if name == 'codex_link':
             tid = ident(tid)
-            title = tidy(a.get("title"), 160) or tid
-            if any(l["id"] == tid for l in self.db.links(cid)):
-                return {"state": "linked", "thread": tid}
-            return self.db.action(cid, "link", tid, {"title": title}, confirm=True)
-        if name == "codex_open" and not tid:
+            if any(l['id'] == tid for l in self.db.links(cid)):
+                return {'state': 'linked', 'thread': tid}
+            return self.db.action(cid, 'link', tid, {'title': tidy(a.get('title'), 160) or tid}, confirm=True)
+        if name == 'codex_open' and not tid:
             return open_desktop()
         tid = self.db.linked(cid, tid)
-        if name == "codex_send":
-            msg = a.get("message")
-            if not isinstance(msg, str) or not msg.strip():
-                raise Problem("消息不能为空。")
-            if tidy(msg, max(1, len(msg))) != msg:
-                raise Problem("不能转发含敏感字段或控制字符的消息。")
-            r = self.db.action(
-                cid,
-                "send",
-                tid,
-                {
-                    "message": msg,
-                    **{
-                        k: a[k]
-                        for k in ("model", "thinking")
-                        if isinstance(a.get(k), str)
-                    },
-                },
-                a.get("requestId"),
-            )
-            self.ready.set()
+        if name in ('codex_send', 'codex_interrupt'):
+            args = {}
+            if name == 'codex_send':
+                msg = a.get('message')
+                if not isinstance(msg, str) or not msg.strip():
+                    raise Problem('消息不能为空。')
+                if SENSITIVE.search(msg):
+                    raise Problem('不能转发含敏感字段的消息。')
+                args['message'] = msg
+            r = self.db.action(cid, 'send' if name == 'codex_send' else 'interrupt', tid, args, a.get('requestId'))
+            self.actions.set()
             return r
-        if name == "codex_read":
-            return self.db.read(
-                cid,
-                tid,
-                a.get("since", 0),
-                a.get("level") == "full",
-                a.get("includeOutputs") is True,
-            )
-        if name == "codex_open":
+        if name == 'codex_read':
+            return self.db.read(cid, tid, a.get('since', 0), a.get('level') == 'full', a.get('includeOutputs') is True)
+        if name == 'codex_open':
             return open_desktop(tid)
-        if name == "codex_watch":
-            mode = policy(a.get("policy"))
-            with self.db.lock, self.db.db:
-                self.db.db.execute(
-                    "update cx_links set policy=? where chat=? and thread=?",
-                    (mode, cid, tid),
-                )
-            return {"policy": mode}
+        if name == 'codex_watch':
+            return self.set_policy(cid, tid, a.get('policy'))
+
+    def set_policy(self, cid, tid, value):
+        mode = policy(value)
+        with self.db.lock, self.db.db:
+            self.db.db.execute('update cx_links set policy=? where chat=? and thread=?', (mode, cid, tid))
+        return {'policy': mode}
 
     def ui(self, cid, op, a):
         self.desk.store.chat(cid)
-        if op == "state":
+        if op == 'state':
             return self.panel(cid)
-        if op == "enable":
-            self.db.enable(cid, a.get("enabled") is True)
+        if op == 'enable':
+            self.db.enable(cid, a.get('enabled') is True)
             self.start()
             self.desk.index_changed()
             return self.panel(cid)
         if not self.db.enabled(cid):
-            raise Problem("请先启用 Codex 协作。", 409)
-        if op == "relay":
-            return {"command": self.peer_config()}
-        if op == "list":
-            return {"threads": self.list_threads(str(a.get("query", "")))}
-        if op == "open":
-            return open_desktop(a.get("thread"))
-        if op == "link":
-            tid = ident(a.get("thread"))
-            self.link_thread(cid, tid, tidy(a.get("title"), 160) or tid)
+            raise Problem('请先启用 Codex 协作。', 409)
+        if op == 'models':
+            return {'models': self.work.catalogue(), 'cli': self.work.app.info()}
+        if op == 'list':
+            return {'threads': self.list_threads(cid, str(a.get('query') or ''))}
+        if op == 'open' and not a.get('thread'):
+            return open_desktop()
+        if op == 'create':
+            return self.create_request(cid, a, human=True)
+        if op == 'link':
+            tid = ident(a.get('thread'))
+            self.link_thread(cid, tid, tidy(a.get('title'), 160) or tid)
             self.ready.set()
             return self.panel(cid)
-        if op == "unlink":
-            with self.lock(cid), self.db.lock, self.db.db:
-                tid = self.db.linked(cid, a.get("thread"))
-                self.db.db.execute(
-                    "delete from cx_links where chat=? and thread=?", (cid, tid)
-                )
-                self.db.db.execute(
-                    "update cx_actions set state='dismissed' where chat=? and thread=? and state in ('queued','confirm')",
-                    (cid, tid),
-                )
-            return self.panel(cid)
-        if op == "read":
-            return self.db.read(cid, a.get("thread"), a.get("since", 0), True, True)
-        if op == "watch":
-            return self.tool(cid, "codex_watch", a)
-        if op == "forward":
-            tid = self.db.linked(cid, a.get("thread"))
-            seq = int(a.get("seq", 0))
-            if not self.db.get(
-                "select 1 from cx_events where thread=? and seq=?", (tid, seq)
-            ):
-                raise Problem("这条事件已过期。", 404)
-            with self.db.lock, self.db.db:
-                self.db.db.execute(
-                    "update cx_links set force_seq=? where chat=? and thread=?",
-                    (seq, cid, tid),
-                )
-            self.ready.set()
-            return {"queued": True}
-        if op == "resolve":
-            # User has inspected the native history; do not silently replay an uncertain write.
-            with self.db.lock, self.db.db:
-                item = self.db.get(
-                    "select * from cx_batches where id=? and chat=? and state='unknown'",
-                    (a.get("id"), cid),
-                )
-                if item:
-                    self.db.db.execute(
-                        "update cx_batches set state='writing' where id=?",
-                        (item[0]["id"],),
-                    )
-                    self.db.settle(
-                        {**item[0], "ranges": json.loads(item[0]["ranges"])},
-                        "delivered" if a.get("delivered") is True else "failed",
-                    )
-            return self.panel(cid)
-        if op == "action":
+        if op == 'action':
             return self.approve(cid, a)
-        raise Problem("未知协作操作。", 404)
+        if op == 'resolve':
+            with self.db.lock, self.db.db:
+                item = self.db.get("select * from cx_batches where id=? and chat=? and state='unknown'", (a.get('id'), cid))
+                if item:
+                    self.db.db.execute("update cx_batches set state='writing' where id=?", (item[0]['id'],))
+                    self.db.settle({**item[0], 'ranges': json.loads(item[0]['ranges'])},
+                                   'delivered' if a.get('delivered') is True else 'failed')
+            return self.panel(cid)
+        tid = self.db.linked(cid, a.get('thread'))
+        if op == 'read':
+            return {**self.db.read(cid, tid, a.get('since', 0), True, True), 'live': self.work.streaming(tid)}
+        if op == 'watch':
+            return self.set_policy(cid, tid, a.get('policy'))
+        if op == 'settings':
+            return self.work.settings(tid, a)
+        if op == 'confirmfull':
+            self.work.confirm_full(a.get('confirmFullAccess') is True)
+            return {'confirmed': True}
+        if op == 'send':
+            return self.work.send(tid, a.get('message'), human=True)
+        if op == 'interrupt':
+            return self.work.interrupt(tid)
+        if op == 'respond':
+            return self.work.respond(cid, a)
+        if op == 'handoff':
+            return self.work.handoff(tid)
+        if op == 'takeover':
+            self.work.acquire(tid)
+            return self.panel(cid)
+        if op == 'open':
+            return open_desktop(tid)
+        if op == 'unlink':
+            with self.lock(cid), self.db.lock, self.db.db:
+                self.db.db.execute('delete from cx_links where chat=? and thread=?', (cid, tid))
+                self.db.db.execute("update cx_actions set state='dismissed' where chat=? and thread=? and state in ('queued','confirm')", (cid, tid))
+            return self.panel(cid)
+        if op == 'forward':
+            seq = int(a.get('seq', 0))
+            if not self.db.get('select 1 from cx_events where thread=? and seq=?', (tid, seq)):
+                raise Problem('这条事件已过期。', 404)
+            with self.db.lock, self.db.db:
+                self.db.db.execute('update cx_links set force_seq=? where chat=? and thread=?', (seq, cid, tid))
+            self.ready.set()
+            return {'queued': True}
+        raise Problem('未知协作操作。', 404)
 
     def approve(self, cid, a):
-        with self.lock(cid), self.db.lock, self.db.db:
-            rows = self.db.get(
-                "select * from cx_actions where chat=? and id=?", (cid, a.get("id"))
-            )
+        with self.lock(cid):
+            rows = self.db.get('select * from cx_actions where chat=? and id=?', (cid, a.get('id')))
             if not rows:
-                raise Problem("请求不存在。", 404)
+                raise Problem('请求不存在。', 404)
             r = rows[0]
-            args = json.loads(r["args"])
-            action = a.get("decision")
-            state = r["state"]
-            if action == "dismiss" and state in (
-                "unknown",
-                "confirm",
-                "queued",
-                "draft",
-            ):
-                new = "dismissed"
-            elif action == "approve" and state == "confirm":
-                if r["kind"] == "link":
-                    self.link_thread(cid, r["thread"], args.get("title"))
-                    new = "done"
+            want = a.get('decision')
+            if want == 'dismiss' and r['state'] in ('confirm', 'queued', 'unknown', 'failed'):
+                new = 'dismissed'
+            elif want == 'approve' and r['state'] == 'confirm':
+                if r['kind'] == 'link':
+                    self.link_thread(cid, r['thread'], json.loads(r['args']).get('title'))
+                    new = 'done'
                 else:
-                    new = "queued"
-            elif (
-                action == "openDraft"
-                and state == "queued"
-                and r["kind"] in ("create", "send")
-            ):
-                if r["kind"] == "create":
-                    open_desktop(prompt=args.get("prompt"), project=args.get("project"))
-                else:
-                    open_desktop(r["thread"])
-                new = "draft"
-            elif action == "confirmSent" and state == "draft":
-                if r["kind"] == "create":
-                    self.link_thread(
-                        cid, ident(a.get("thread")), args["title"], fresh=True
-                    )
-                new = "done"
+                    new = 'queued'
             else:
                 return self.panel(cid)
-            self.db.db.execute(
-                "update cx_actions set state=? where id=?", (new, r["id"])
-            )
+            with self.db.lock, self.db.db:
+                self.db.db.execute('update cx_actions set state=?,at=? where id=? and state=?',
+                                   (new, time.time(), r['id'], r['state']))
+            self.actions.set()
             self.ready.set()
         return self.panel(cid)
 
-    def claim(self, capable=None):
-        with self.db.lock, self.db.db:
-            rows = self.db.get(
-                "select a.* from cx_actions a join cx_chats c on a.chat=c.chat where c.enabled and a.state='queued' and a.kind in ('send','create') order by a.at"
-            )
-            for r in rows:
-                name = (
-                    "send_message_to_thread" if r["kind"] == "send" else "create_thread"
-                )
-                if capable is not None and name not in capable:
-                    continue
-                # The UI approved the link/create, not a broader set of desktop operations.
-                if r["kind"] == "send" and not self.db.get(
-                    "select 1 from cx_links where chat=? and thread=?",
-                    (r["chat"], r["thread"]),
-                ):
-                    continue
-                self.db.db.execute(
-                    "update cx_actions set state='claimed',at=? where id=?",
-                    (self.clock(), r["id"]),
-                )
-                return {
-                    "id": r["id"],
-                    "tool": name,
-                    "thread": r["thread"],
-                    "arguments": json.loads(r["args"]),
-                }
+    def link_thread(self, cid, tid, title):
+        known = self.db.get('select * from cx_threads where id=?', (tid,))
+        if not known and not locate(self.home, tid):
+            raise Problem('找不到对应的桌面会话记录；请在 Codex 中打开会话后重试。', 404)
+        self.db.link(cid, tid, title)
+        with self.work.gates[tid]:
+            row = self.db.thread(tid)
+            if row['owner'] == 'desktop':
+                self.refresh(row)
 
-    def complete(self, aid, ok, thread=None):
-        with self.db.lock, self.db.db:
-            rows = self.db.get(
-                "select * from cx_actions where id=? and state='claimed'", (aid,)
-            )
-            if not rows:
-                return {"accepted": False}
-            r = rows[0]
-            new = "done" if ok else "unknown"
-            if ok and r["kind"] == "create":
-                try:
-                    self.db.link(
-                        r["chat"],
-                        ident(thread),
-                        json.loads(r["args"])["title"],
-                        fresh=True,
-                    )
-                except Problem:
-                    new = "unknown"
-            self.db.db.execute("update cx_actions set state=? where id=?", (new, aid))
-            return {"accepted": True, "state": new}
-
-    def peer(self, name, a):
-        self.last_peer = time.monotonic()
-        if name == "desktop_next":
-            action = None if self.stop.is_set() else self.claim()
-            return {"action": action, "idle": action is None}
-        if name == "desktop_receipt":
-            return self.complete(a.get("id"), a.get("ok") is True, a.get("thread"))
-        raise Problem("未知中继工具。")
-
-    def link_thread(self, cid, tid, title, *, fresh=False):
-        path = locate(self.home, tid)
-        if not path and not self.bridge.discover() and not self.last_peer:
-            raise Problem(
-                "找不到对应的桌面会话记录；请在 Codex 中打开该会话后重试。", 404
-            )
-        with self.db.lock:
-            self.db.link(cid, tid, title, fresh=fresh)
-            if path:
-                record = self.db.get("select * from cx_threads where id=?", (tid,))[0]
-                self.refresh(record)
-
-    def send_tools(self):
+    def work_loop(self):
         while not self.stop.is_set():
+            self.work.restore()
+            self.stop.wait(0.5)
+
+    def action_cycle(self):
+        rows = self.db.get("select a.* from cx_actions a join cx_chats c on c.chat=a.chat where a.state='queued' and c.enabled order by a.at")
+        for r in rows:
+            if self.stop.is_set():
+                break
+            cid, tid, kind, aid = (r[k] for k in ('chat', 'thread', 'kind', 'id'))
+            args = json.loads(r['args'])
+            gate = self.work.gates[tid] if tid else threading.RLock()
+            if not gate.acquire(blocking=False):
+                continue
             try:
-                self.provider_cycle()
-            except (OSError, Problem, ValueError):
-                pass
-            self.stop.wait(1)
+                if self.work.humans.get(tid, 0):
+                    continue
+                with self.db.lock, self.db.db:
+                    changed = self.db.db.execute("update cx_actions set state='claimed',at=? where id=? and state='queued'",
+                                                  (time.time(), aid)).rowcount
+                if not changed:
+                    continue
+                result, error, state = {}, '', 'done'
+                try:
+                    if kind == 'create':
+                        result = self.work.create(cid, args)
+                    else:
+                        self.db.linked(cid, tid)
+                        result = self.work.send(tid, args['message']) if kind == 'send' else self.work.interrupt(tid)
+                except (Problem, OSError) as exc:
+                    state = 'unknown' if isinstance(exc, Disconnected) and exc.uncertain else 'failed'
+                    error = str(exc) if isinstance(exc, Problem) else '无法访问项目文件夹。'
+                with self.db.lock, self.db.db:
+                    self.db.db.execute("update cx_actions set thread=?,state=?,error=?,result=? where id=? and state='claimed'",
+                                       (result.get('thread', tid), state, error, json.dumps(result), aid))
+                if state == 'done' and kind == 'create' and args.get('notify'):
+                    thread = result['thread']
+                    self.db.record(thread, [event('thread_ready', '', aid, '用户已确认，可向这个会话发送委派任务。')])
+                    self.ready.set()
+            finally:
+                gate.release()
+
+    def action_loop(self):
+        while not self.stop.is_set():
+            self.action_cycle()
+            self.actions.wait(0.5)
+            self.actions.clear()
 
     def refresh(self, l):
-        tid = l["id"]
-        path = Path(l["path"]) if l["path"] else None
-        now = self.clock()
-        first = path is None
-        if path is None or not path.is_file():
-            if now - self.last_search.get(tid, -3600) < 20:
+        tid = l['id']
+        with self.work.gates[tid]:
+            l = self.db.thread(tid)
+            if l['owner'] != 'desktop':
                 return
-            self.last_search[tid] = now
-            path = locate(self.home, tid)
-        if not path:
-            return
-        if not first and path.stat().st_size == l["offset"]:
-            return
-        offset, rows = tail(path, l["offset"])
-        self.db.record(
-            tid,
-            rows,
-            path=path,
-            offset=offset,
-            baseline=first and l["offset"] is None,
-            now=now,
-        )
+            path = Path(l['path']) if l['path'] else None
+            now = self.clock()
+            first = path is None
+            if path is None or not path.is_file():
+                if now - self.last_search.get(tid, -3600) < 20:
+                    return
+                self.last_search[tid] = now
+                path = locate(self.home, tid, managed=l['origin'] == 'frontstage')
+            if not path or (not first and path.stat().st_size == l['offset']):
+                return
+            offset, rows = tail(path, l['offset'])
+            self.db.record(tid, rows, path=path, offset=offset, baseline=first and l['offset'] is None, now=now)
 
     def pending_mode(self, cid):
         d = self.desk
@@ -643,7 +512,8 @@ class Collaboration:
                 tracks = self.db.tracks()
                 for l in tracks:
                     try:
-                        self.refresh(l)
+                        if l["owner"] == "desktop":
+                            self.refresh(l)
                     except OSError:
                         continue
                     if l["state"] == "running" and now - l["activity"] >= 30 * 60:
@@ -685,113 +555,3 @@ class Collaboration:
             self.ready.wait(2)
             self.ready.clear()
             self.stop.wait(0.18)
-
-    def provider_cycle(self):
-        names = self.bridge.discover()
-        if not names:
-            return False
-        action = self.claim(names)
-        if action:
-            params = dict(action["arguments"])
-            if action["thread"]:
-                params["threadId"] = action["thread"]
-            try:
-                res = self.bridge.call(action["tool"], params)
-                self.complete(
-                    action["id"],
-                    res.get("ok") is not False,
-                    res.get("threadId") or res.get("id"),
-                )
-            except (OSError, ValueError):
-                self.complete(action["id"], False)
-        return True
-
-    def poll_tools(self):
-        # Long-polling is independent of user sends, filesystem tailing and delivery.
-        while not self.stop.is_set():
-            try:
-                if self.bridge.discover():
-                    for l in self.db.tracks():
-                        if self.stop.is_set():
-                            break
-                        self.poll_one(l)
-            except (OSError, Problem, ValueError, TypeError):
-                pass
-            self.stop.wait(3)
-
-    def poll_one(self, l, timeout_ms=2000):
-        names = self.bridge.discover()
-        tid = l["id"]
-        cursor = l["wait_cursor"]
-        item = l["item_cursor"]
-        if "read_thread" in names:
-            page = self.bridge.call(
-                "read_thread",
-                {
-                    "threadId": tid,
-                    "itemCursor": item or None,
-                    "includeOutputs": False,
-                    "turnLimit": 2,
-                },
-            )
-            nc = (
-                (page.get("page") or {}).get("nextItemCursor")
-                or page.get("itemCursor")
-                or item
-            )
-            self.db.record(
-                tid,
-                list(projected(page)),
-                item_cursor=nc,
-                baseline=not item and not l["head"] and l["offset"] is None,
-            )
-        if "wait_threads" in names:
-            info = self.bridge.call(
-                "wait_threads",
-                {
-                    "threadIds": [tid],
-                    "afterCursor": cursor or None,
-                    "timeoutMs": min(120000, max(0, int(timeout_ms))),
-                },
-                min(120000, max(0, int(timeout_ms))) / 1000 + 4,
-            )
-            nc = info.get("nextCursor") or info.get("cursor") or cursor
-        elif "read_thread" in names:
-            info = page
-            nc = cursor
-        else:
-            return
-        items = info.get("threads") or [info]
-        ev = []
-        for x in items:
-            if not isinstance(x, dict) or x.get("id", x.get("threadId", tid)) != tid:
-                continue
-            st = x.get("status")
-            typ = (
-                {
-                    "completed": "task_complete",
-                    "failed": "turn_failed",
-                    "interrupted": "turn_aborted",
-                    "needsAttention": "request_user_input",
-                    "waiting": "request_user_input",
-                    "waiting_for_approval": "exec_approval_request",
-                }.get(st)
-                if isinstance(st, str)
-                else None
-            )
-            if typ and (x.get("turnId") or nc):
-                e = public_event(
-                    {
-                        "type": "event_msg",
-                        "payload": {"type": typ, "turn_id": x.get("turnId") or str(nc)},
-                    }
-                )
-                if e:
-                    ev.append(e)
-        self.db.record(
-            tid,
-            ev,
-            wait_cursor=nc,
-            baseline=not cursor and not l["head"] and l["offset"] is None,
-        )
-        self.ready.set()

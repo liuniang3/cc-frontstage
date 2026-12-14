@@ -173,6 +173,9 @@ __pycache__/
 !/scripts/verify-bridge-upgrade.py
 !/CODEX_COLLABORATION.md
 !/codex_collab.py
+!/codex_app_events.py
+!/codex_app_server.py
+!/codex_workspace.py
 !/codex_desktop.py
 !/codex_events.py
 !/codex_journal.py
@@ -180,3 +183,5 @@ __pycache__/
 !/ui/CodexPanel.jsx
 !/ui/codex-panel.css
 !/tests/test_codex_collab.py
+!/tests/test_codex_app.py
+!/tests/test_codex_workspace_browser.py

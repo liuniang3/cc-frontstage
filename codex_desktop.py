@@ -1,31 +1,21 @@
-"""Desktop integration via public links or a user-connected tool provider (never another chat's pipe)."""
+"""Public desktop links and read-only local session discovery."""
 
 import json
 import os
-import struct
 import threading
 import time
-from urllib.parse import urlencode
-from uuid import uuid4
 
 from codex_events import ident, tidy
 from engine import Problem
 
 
-def open_desktop(tid=None, *, prompt=None, project=None):
-    if tid:
-        uri = "codex://threads/" + ident(tid)
-    elif prompt or project:
-        uri = "codex://new?" + urlencode(
-            {k: v for k, v in {"prompt": prompt, "path": project}.items() if v}
-        )
-    else:
-        uri = "codex://threads/new"
+def open_desktop(tid=None):
+    uri = 'codex://threads/' + ident(tid) if tid else 'codex://threads/new'
     try:
         os.startfile(uri)
     except (AttributeError, OSError):
         raise Problem("请安装或打开 Codex 桌面端。", 409) from None
-    return {"opened": True, "draft": not tid}
+    return {"opened": True}
 
 
 def desktop_index(home, query=""):
@@ -50,104 +40,6 @@ def desktop_index(home, query=""):
     except FileNotFoundError:
         pass
     return list(reversed(found.values()))
-
-
-class PairedTools:
-    """Optional third-party tool provider, explicitly paired by its owner. No private Codex identity/endpoint discovery."""
-
-    def __init__(self, path=None, rpc=None):
-        self.path = path
-        self.rpc = rpc or self._pipe
-        self.names = set()
-        self.last = 0.0
-        self.lock = threading.Lock()
-
-    def _pipe(self, method, params, timeout):
-        # Dedicated provider namespace, not the host application's internal pipes.
-        if not self.path or not self.path.startswith(
-            "\\\\.\\pipe\\ccfrontstage-codex-"
-        ):
-            raise OSError("No paired provider")
-        import ctypes, msvcrt
-        from ctypes import wintypes as w
-
-        k = ctypes.WinDLL("kernel32", use_last_error=True)
-        k.WaitNamedPipeW.argtypes = [w.LPCWSTR, w.DWORD]
-        if not k.WaitNamedPipeW(self.path, 1500):
-            raise OSError("Provider unavailable")
-        req = {"jsonrpc": "2.0", "id": uuid4().hex, "method": method, "params": params}
-        raw = json.dumps(req, ensure_ascii=False).encode()
-        expired = threading.Event()
-        with open(self.path, "r+b", buffering=0) as f:
-            # CancelIoEx cancels an outstanding read, not just the caller's wait.
-            handle = w.HANDLE(msvcrt.get_osfhandle(f.fileno()))
-            k.CancelIoEx.argtypes = [w.HANDLE, ctypes.c_void_p]
-
-            def abort():
-                expired.set()
-                k.CancelIoEx(handle, None)
-
-            timer = threading.Timer(timeout, abort)
-            timer.daemon = True
-            timer.start()
-            try:
-
-                def take(n):
-                    out = bytearray()
-                    while len(out) < n:
-                        if expired.is_set():
-                            raise TimeoutError()
-                        part = f.read(n - len(out))
-                        if not part:
-                            raise EOFError()
-                        out += part
-                    return out
-
-                f.write(struct.pack("<I", len(raw)) + raw)
-                size = struct.unpack("<I", take(4))[0]
-                if size > 8 * 1024 * 1024:
-                    raise OSError("Invalid provider response")
-                result = json.loads(take(size))
-                if result.get("id") != req["id"] or "error" in result:
-                    raise OSError("Provider did not confirm request")
-                return result["result"]
-            finally:
-                timer.cancel()
-
-    def discover(self):
-        if not self.path:
-            return set()
-        with self.lock:
-            if time.monotonic() - self.last < 4:
-                return self.names.copy()
-            try:
-                self.names = {
-                    x["name"]
-                    for x in self.rpc("tools/list", {}, 3).get("tools", [])
-                    if isinstance(x, dict) and isinstance(x.get("name"), str)
-                }
-            except (OSError, EOFError, ValueError, KeyError):
-                self.names = set()
-            self.last = time.monotonic()
-            return self.names.copy()
-
-    def call(self, name, args, timeout=15):
-        if name not in self.discover():
-            raise OSError("Provider capability unavailable")
-        try:
-            result = self.rpc("tools/call", {"name": name, "arguments": args}, timeout)
-            if result.get("isError"):
-                raise OSError("Tool not confirmed")
-            if isinstance(result.get("structuredContent"), dict):
-                return result["structuredContent"]
-            if isinstance(result.get("content"), list):
-                return json.loads(result["content"][0]["text"])
-            return result
-        except (OSError, ValueError, IndexError, KeyError, EOFError):
-            with self.lock:
-                self.names.clear()
-                self.last = 0
-            raise OSError("Provider disconnected") from None
 
 
 def watch_directory(root, stop, changed):

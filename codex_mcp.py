@@ -8,6 +8,8 @@ from pathlib import Path
 from urllib import request
 from urllib.parse import urlsplit
 
+from app_version import VERSION
+
 STR = {"type": "string"}
 INT = {"type": "integer"}
 BOOL = {"type": "boolean"}
@@ -26,66 +28,21 @@ def tool(name, description, properties, required=()):
 
 
 TOOLS = [
-    tool("codex_threads", "查找桌面会话标题。", {"query": STR}),
-    tool(
-        "codex_link",
-        "申请关联或新建桌面会话；等用户在侧栏确认。",
-        {
-            "thread": STR,
-            "title": STR,
-            "create": {
-                "type": "object",
-                "properties": {
-                    k: STR for k in ("title", "prompt", "project", "model", "thinking")
-                },
-            },
-            "requestId": STR,
-        },
-    ),
-    tool(
-        "codex_send",
-        "给已关联的桌面会话发送原文；同一意图复用 requestId；queued/unknown 不等于已送达，不要自动重发。",
-        {
-            "thread": STR,
-            "message": STR,
-            "requestId": STR,
-            "model": STR,
-            "thinking": STR,
-        },
-        ["thread", "message"],
-    ),
-    tool(
-        "codex_read",
-        "按 seq 游标增量取摘要，full 可读取面板事件；命令输出默认省略。",
-        {
-            "thread": STR,
-            "since": INT,
-            "level": {"enum": ["digest", "full"]},
-            "includeOutputs": BOOL,
-        },
-        ["thread"],
-    ),
-    tool(
-        "codex_watch",
-        "设置 final / manual / checkpoint:20m / watch:关键词。",
-        {"thread": STR, "policy": STR},
-        ["thread", "policy"],
-    ),
-    tool("codex_open", "在 Codex 桌面端打开已关联会话。", {"thread": STR}),
-    tool("codex_status", "查看当前会话关联、待办和回执状态；不阻塞。", {}),
-]
-PEER = [
-    tool(
-        "desktop_next",
-        "领取一条经用户授权的桌面操作。无待办立即返回；对不确定操作不要重发。",
-        {},
-    ),
-    tool(
-        "desktop_receipt",
-        "只在原生工具返回后提交回执。新建须提交真实桌面会话 ID；不确定请传 ok=false。",
-        {"id": STR, "ok": BOOL, "thread": STR},
-        ["id", "ok"],
-    ),
+    tool("codex_threads", "查找已关联会话和 Codex 桌面会话标题。", {"query": STR}),
+    tool("codex_create", "请求新建 Codex 会话，用户在工作区确认后才创建。创建成功后工作区会发送回报，也可用 codex_status 查会话 ID；同一意图复用 requestId。",
+         {k: STR for k in ("title", "project", "model", "effort", "requestId")}),
+    tool("codex_link", "申请关联已有 Codex 会话，用户确认后关联；默认只读。",
+         {"thread": STR, "title": STR}, ["thread"]),
+    tool("codex_send", "给已关联且由工作区持有写入权的会话发送原文；空闲开启新回合，运行中补充到现有回合。同一意图复用 requestId；queued/unknown 不等于已送达，不要自动重发。",
+         {"thread": STR, "message": STR, "requestId": STR}, ["thread", "message"]),
+    tool("codex_interrupt", "中断工作区正在运行的已关联 Codex 会话。",
+         {"thread": STR, "requestId": STR}, ["thread"]),
+    tool("codex_read", "按 seq 游标增量取公开摘要，full 含面板历史；命令输出默认省略。",
+         {"thread": STR, "since": INT, "level": {"enum": ["digest", "full"]}, "includeOutputs": BOOL}, ["thread"]),
+    tool("codex_watch", "设置 final / manual / checkpoint:20m / watch:关键词。",
+         {"thread": STR, "policy": STR}, ["thread", "policy"]),
+    tool("codex_open", "使用公开会话链接在 Codex 桌面端打开，不转移写入权。", {"thread": STR}),
+    tool("codex_status", "查看当前会话关联、等待用户的事项及回执；不阻塞、不代用户批准或答题。", {}),
 ]
 
 
@@ -134,7 +91,7 @@ def serve(path):
         # No redirects or system proxy for this process-local capability.
         import http.client
 
-        c = http.client.HTTPConnection("127.0.0.1", u.port, timeout=18)
+        c = http.client.HTTPConnection("127.0.0.1", u.port, timeout=25)
         try:
             c.request("POST", u.path, req.data, dict(req.header_items()))
             r = c.getresponse()
@@ -145,56 +102,43 @@ def serve(path):
         finally:
             c.close()
 
-    return run(*streams(), call, PEER if cfg.get("peer") else TOOLS)
+    return run(*streams(), call, TOOLS)
 
 
 def run(stdin, stdout, call, tools):
-    names = {t["name"]: t for t in tools}
+    names = {t["name"] for t in tools}
+
+    def emit(rid, **body):
+        raw = json.dumps({"jsonrpc": "2.0", "id": rid, **body}, ensure_ascii=False)
+        stdout.write((raw + "\n").encode())
+        stdout.flush()
+
     for line in stdin:
         try:
             item = json.loads(line)
-            rid = item.get("id")
-            method = item.get("method")
-            params = item.get("params") or {}
+            rid, method, params = item.get("id"), item.get("method"), item.get("params") or {}
         except (ValueError, AttributeError):
             continue
         if rid is None:
             continue
-        reply = {"jsonrpc": "2.0", "id": rid}
         if method == "initialize":
-            available = ("2024-11-05", "2025-03-26", "2025-06-18", "2025-11-25")
+            supported = ("2024-11-05", "2025-03-26", "2025-06-18", "2025-11-25")
             version = params.get("protocolVersion")
-            reply["result"] = {
-                "protocolVersion": version if version in available else available[-1],
-                "capabilities": {"tools": {}},
-                "serverInfo": {"name": "frontstage-codex", "version": "1.12.0"},
-            }
+            emit(rid, result={"protocolVersion": version if version in supported else supported[-1],
+                              "capabilities": {"tools": {}},
+                              "serverInfo": {"name": "frontstage-codex", "version": VERSION}})
         elif method == "ping":
-            reply["result"] = {}
+            emit(rid, result={})
         elif method == "tools/list":
-            reply["result"] = {"tools": tools}
+            emit(rid, result={"tools": tools})
         elif method == "tools/call" and params.get("name") in names:
             try:
-                result = call(params["name"], params.get("arguments") or {})
-                reply["result"] = {
-                    "content": [
-                        {"type": "text", "text": json.dumps(result, ensure_ascii=False)}
-                    ]
-                }
+                value = call(params["name"], params.get("arguments") or {})
+                reply = {"content": [{"type": "text", "text": json.dumps(value, ensure_ascii=False)}]}
             except (ValueError, OSError) as exc:
-                reply["result"] = {
-                    "isError": True,
-                    "content": [
-                        {
-                            "type": "text",
-                            "text": str(exc)
-                            if isinstance(exc, ValueError)
-                            else "工作台未连接。",
-                        }
-                    ],
-                }
+                message = str(exc) if isinstance(exc, ValueError) else "工作台未连接。"
+                reply = {"isError": True, "content": [{"type": "text", "text": message}]}
+            emit(rid, result=reply)
         else:
-            reply["error"] = {"code": -32601, "message": "Method not found"}
-        stdout.write((json.dumps(reply, ensure_ascii=False) + "\n").encode())
-        stdout.flush()
+            emit(rid, error={"code": -32601, "message": "Method not found"})
     return 0

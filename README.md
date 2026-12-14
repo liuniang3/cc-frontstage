@@ -2,7 +2,7 @@
 
 <img src="web/frontstage.png" alt="CC Frontstage · 舞台与终端提示符" width="112">
 
-CC Frontstage是一个面向普通用户的 Windows 本地 CLI 工作台。**当前接入的是原版 Claude Code CLI**：聊天、续聊、思考深度和项目读取均由本机 `claude` 处理。它不是某个模型供应商的专属客户端，也不是新的模型 API 中转。未实现 Codex、OpenCode 等其他运行后端。
+CC Frontstage是一个面向普通用户的 Windows 本地 CLI 工作台。**当前接入的是原版 Claude Code CLI**：聊天、续聊、思考深度和项目读取均由本机 `claude` 处理。它不是某个模型供应商的专属客户端，也不是新的模型 API 中转。Claude 会话仍走 Claude Code；右侧可选接入原版 Codex CLI 的 App Server 作为协作工作区。
 
 **这是非官方第三方工具，与 Anthropic 无关联。** 名称中的 CC 指 Claude Code；请自行安装官方 Claude Code CLI。图标不是 Anthropic 或 Claude 的官方标识。
 
@@ -126,4 +126,4 @@ CC Frontstage从本机 `claude --help` 读取 `--permission-mode` 的选项，�
 
 ### Codex 协作
 
-右侧 **Codex** 标签可选择性关联桌面聊天，按进度、审批和完成状态向当前 Claude 回复。普通聊天默认不加载插件。自动写入需要已连接的桌面中继，未连接时可用公开深度链接手动处理。见 [配置与交付语义](CODEX_COLLABORATION.md)。
+在会话详情切到 **Codex**，打开「启用协作」。可直接和 Codex 对话、查看进度并处理审批 / 提问，也可让 Claude 申请新建或关联 Codex 会话，再自动委派和纠偏。无需运行中继聊天；请安装支持该协议的官方 Codex CLI（0.177.1 或以上）。已有桌面会话默认只读，接管与交还以原生写入权为准。见 [配置与交付语义](CODEX_COLLABORATION.md)。

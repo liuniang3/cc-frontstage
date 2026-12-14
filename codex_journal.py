@@ -44,6 +44,20 @@ class Journal:
             CREATE TABLE IF NOT EXISTS cx_actions(id TEXT PRIMARY KEY,chat TEXT REFERENCES cx_chats(chat) ON DELETE CASCADE,kind TEXT,thread TEXT,args TEXT,state TEXT,at REAL);
             CREATE TABLE IF NOT EXISTS cx_batches(id TEXT PRIMARY KEY,chat TEXT REFERENCES cx_chats(chat) ON DELETE CASCADE,ranges TEXT,body TEXT,state TEXT,at REAL);
             """)
+            for table, additions in {
+                "cx_threads": {"owner": "text default 'desktop'", "origin": "text default 'desktop'",
+                               "project": "text default ''", "options": "text default '{}'",
+                               "usage": "text default '{}'"},
+                "cx_actions": {"error": "text default ''", "result": "text default '{}'"},
+            }.items():
+                columns = {r[1] for r in self.db.execute(f"pragma table_info({table})")}
+                for name, spec in additions.items():
+                    if name not in columns:
+                        self.db.execute(f"alter table {table} add column {name} {spec}")
+            # Old desktop draft/provider actions must never be replayed using the new transport.
+            if not self.db.execute("select 1 from prefs where key='codexAppServerMigrated'").fetchone():
+                self.db.execute("update cx_actions set state='dismissed' where state in ('queued','draft')")
+                self.db.execute("insert into prefs(key,val) values('codexAppServerMigrated','1')")
             # An interrupted flush or desktop mutation is indeterminate; never replay by guessing.
             self.db.execute(
                 "update cx_batches set state='unknown' where state='writing'"
@@ -93,9 +107,17 @@ class Journal:
 
     def links(self, cid):
         return self.get(
-            "select t.id,t.title,t.head,t.state,t.model,t.effort,t.tokens,l.policy,l.seen,l.force_seq,l.linked_at from cx_links l join cx_threads t on t.id=l.thread where l.chat=? order by l.rowid",
+            "select t.id,t.title,t.head,t.state,t.model,t.effort,t.tokens,t.owner,t.origin,t.project,t.options,t.usage,l.policy,l.seen,l.force_seq,l.linked_at from cx_links l join cx_threads t on t.id=l.thread where l.chat=? order by l.rowid",
             (cid,),
         )
+
+    def thread(self, tid):
+        return self.get("select * from cx_threads where id=?", (tid,))[0]
+
+    def update_thread(self, tid, **fields):
+        with self.lock, self.db:
+            self.db.execute("update cx_threads set " + ",".join(k+"=?" for k in fields) +
+                            " where id=?", (*fields.values(), tid))
 
     def tracks(self):
         return self.get(
@@ -202,15 +224,15 @@ class Journal:
         body = json.dumps(args, ensure_ascii=False)
         with self.lock, self.db:
             self.db.execute(
-                "insert or ignore into cx_actions values(?,?,?,?,?,?,?)",
+                "insert or ignore into cx_actions(id,chat,kind,thread,args,state,at) values(?,?,?,?,?,?,?)",
                 (aid, cid, kind, tid, body, state, time.time()),
             )
             row = self.get(
-                "select id,state,args from cx_actions where id=? and chat=?", (aid, cid)
+                "select id,state,args,thread,error,result from cx_actions where id=? and chat=?", (aid, cid)
             )[0]
             if row["args"] != body:
                 raise Problem("相同回执 ID 已用于不同内容。", 409)
-            return {k: row[k] for k in ("id", "state")}
+            return {k: row[k] for k in ("id", "state", "thread", "error")} | json.loads(row["result"])
 
     def prepare(
         self, cid, *, cause="timer", working=False, terminal_busy=False, now=None

@@ -148,7 +148,8 @@ class Job:
             prompt, quotes, additions = compose() if self.phase == "finishing" and compose else (text, (), ())
             row = store.stream_row(self.chat, "user", text, state="queued", files=files, quotes=quotes,
                                    meta={**({"images": images} if images else {}),
-                                         **({"sendAdditions": additions} if additions else {})})
+                                         **({"sendAdditions": additions} if additions else {}),
+                                         **({"codexReport": report["body"]} if report else {})})
             mid = row["id"]
             self.deliveries[mid] = (staged, slash, skill)
             try:
@@ -162,7 +163,6 @@ class Job:
                 self.publish(row={**row, "state": "error", "note": "未能写入 Claude Code。"})
                 raise Problem("未能写入 Claude Code。", 409) from None
             self.input_activity = time.monotonic()
-            if report: row["meta"]["codexReport"] = report["body"]
             self.publish(row=row)
             return True
 
@@ -372,7 +372,7 @@ class Desk:
 
     def has_activity(self):
         with self.lock:
-            return bool(self.active or any(not t.released for t in self.terminals.values()))
+            return bool(self.active or any(not t.released for t in self.terminals.values()) or self.codex.work.busy())
 
     def writer(self, cid, native):
         # Call under the desk lock, including the check/reservation at launch.

@@ -133,7 +133,21 @@ class Mock(BaseHTTPRequestHandler):
         # CLI may coalesce a previous local command and the next user block. A
         # prior command's arguments are context, not another requested write.
         prelude = ""
-        if hasattr(self.server,'frontstage_target') and ('FRONTSTAGE_DELEGATE_QA' in last or 'CX_FINISHED_QA' in last) and not permission_result:
+        if hasattr(self.server, 'frontstage_create') and "FRONTSTAGE_CREATE_QA" in last and not permission_result:
+            project_tool = {"id": "toolu_" + uuid.uuid4().hex, "name": "mcp__frontstage-codex__codex_create",
+                            "input": {"title": "委派验收 · 导出检查", "project": self.server.frontstage_create,
+                                      "effort": "low", "requestId": "fixture-create"}}
+            txt = ""
+        elif hasattr(self.server, 'frontstage_create') and permission_result and "FRONTSTAGE_CREATE_QA" in prior_input:
+            txt = "已申请新建，等待用户确认。"
+        elif hasattr(self.server, 'frontstage_create') and 'Codex 会话已创建' in last and not permission_result:
+            import re
+            tid = re.search(r'· ([0-9a-f-]{36}) · #', last).group(1)
+            self.server.frontstage_target = tid
+            project_tool = {"id": "toolu_" + uuid.uuid4().hex, "name": "mcp__frontstage-codex__codex_send",
+                            "input": {"thread": tid, "message": "开始合成任务", "requestId": "initial"}}
+            txt = ""
+        elif hasattr(self.server,'frontstage_target') and ('FRONTSTAGE_DELEGATE_QA' in last or 'CX_FINISHED_QA' in last) and not permission_result:
             correcting='CX_FINISHED_QA' in last
             project_tool={'id':'toolu_'+uuid.uuid4().hex,'name':'mcp__frontstage-codex__codex_send','input':{'thread':self.server.frontstage_target,'message':'请核对第二项' if correcting else getattr(self.server,'frontstage_initial','开始合成任务'),'requestId':'correction' if correcting else 'initial'}}
             txt=''
@@ -602,7 +616,7 @@ class Lab:
             method=method,
         )
         try:
-            with request.urlopen(req, timeout=20) as r:
+            with request.build_opener(request.ProxyHandler({})).open(req, timeout=20) as r:
                 return json.load(r)
         except error.HTTPError as exc:
             # Report the fixture's actual rejection when a test didn't expect it.

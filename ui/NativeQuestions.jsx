@@ -12,7 +12,7 @@ function answerFor(q, choice) {
   return picks.map(i => i === q.options.length ? other : q.options[i].label).join(", ");
 }
 
-export function NativeQuestions({ input, respond, busy, session, waiting, defer, draft, saveDraft }) {
+export function NativeQuestions({ input, respond, busy, session, waiting, defer, draft, saveDraft, answerKey }) {
   const [qs] = useState(() => questionsFrom(input));
   const { choices = {}, active = 0 } = draft || {};
   const [cursor, setCursor] = useState(() => choices[active]?.picks[0] ?? 0);
@@ -20,8 +20,9 @@ export function NativeQuestions({ input, respond, busy, session, waiting, defer,
   const base = useId();
   const q = qs[active];
   const selection = choices[active] || { picks: [], other: "" };
-  const options = q ? [...q.options, { label: "其他…" }] : [];
+  const options = q ? [...q.options, ...(q.freeform !== false ? [{ label: "其他…" }] : [])] : [];
   const other = q?.options.length;
+  const OtherInput = q?.isSecret ? "input" : "textarea";
   const setChoices = values => saveDraft({ active, choices: values });
   const focusChoice = i => form.current?.querySelector(`[data-choice="${i}"]`)?.focus();
   const replies = values => qs.map((question, i) => answerFor(question, values[i]));
@@ -51,7 +52,7 @@ export function NativeQuestions({ input, respond, busy, session, waiting, defer,
   function submit(values) {
     const answers = replies(values);
     if (!busy && answers.length && answers.every(Boolean)) {
-      respond("allow", Object.fromEntries(qs.map((question, i) => [question.question, answers[i]])));
+      respond("allow", Object.fromEntries(qs.map((question, i) => [answerKey ? question[answerKey] : question.question, answers[i]])));
     }
   }
   function advance(values) {
@@ -117,8 +118,8 @@ export function NativeQuestions({ input, respond, busy, session, waiting, defer,
                 {i < 9 && <kbd aria-hidden="true">{i + 1}</kbd>}
               </button>
               {typeof option.preview === "string" && option.preview && <pre className="questionPreview" aria-label={`${option.label} 预览`}>{option.preview}</pre>}
-              {i === other && picked && <textarea id={`${base}-other`} ref={otherInput} className="questionOther" aria-label="自定义答案"
-                rows={2} placeholder="输入你的回答…" value={selection.other} disabled={busy}
+              {i === other && picked && <OtherInput id={`${base}-other`} ref={otherInput} className="questionOther" aria-label="自定义答案"
+                rows={q.isSecret ? undefined : 2} type={q.isSecret ? "password" : undefined} autoComplete="off" placeholder="输入你的回答…" value={selection.other} disabled={busy}
                 onChange={e => setChoices({ ...choices, [active]: { ...selection, other: e.target.value } })}
                 onKeyDown={e => {
                   if (e.nativeEvent.isComposing || e.keyCode === 229 || e.altKey || e.ctrlKey || e.metaKey) return;

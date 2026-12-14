@@ -1,13 +1,11 @@
-"""Synthetic desktop sessions, a length-prefixed provider, real Claude via offline_lab."""
+"""Read-only desktop history and delivery of Codex progress to Claude."""
 
-from contextlib import contextmanager
 from types import SimpleNamespace
-import io, json, os, struct, threading, time, uuid
+import io, json, os, threading, time, uuid
 import pytest
 from codex_events import public_event, tail, locate
 from codex_journal import Journal, DEFAULT
 from codex_collab import Collaboration
-from codex_desktop import PairedTools
 from codex_mcp import run as mcp_run, TOOLS
 from engine import Problem
 from store import Store
@@ -162,107 +160,6 @@ def test_watch_coalesce_user_priority_throttle_and_uncertain_cursor(tmp_path):
     st.db.close()
 
 
-def test_peer_receipts_and_one_time_approval(tmp_path):
-    st = Store(tmp_path / "db")
-    c = st.create()
-    d = SimpleNamespace(store=st, root=tmp_path, index_changed=lambda: None)
-    x = Collaboration(d, home=tmp_path)
-    x.db.enable(c, True)
-    tid = str(uuid.uuid4())
-    transcript(tmp_path, tid)
-    a = x.tool(c, "codex_link", {"thread": tid})
-    assert a["state"] == "confirm"
-    with pytest.raises(Problem):
-        x.tool(c, "codex_send", {"thread": tid, "message": "ping"})
-    x.approve(c, {"id": a["id"], "decision": "approve"})
-    assert x.tool(c, "codex_link", {"thread": tid})["state"] == "linked"
-    msg = {"thread": tid, "message": "ping", "requestId": "one"}
-    rid = x.tool(c, "codex_send", msg)["id"]
-    assert x.claim()["id"] == rid and not x.claim()
-    assert (
-        x.complete(rid, False)["state"] == "unknown"
-        and x.tool(c, "codex_send", msg)["state"] == "unknown"
-        and not x.claim()
-    )
-    a = x.tool(
-        c,
-        "codex_link",
-        {"create": {"title": "One", "prompt": "hi"}, "requestId": "new1"},
-    )
-    assert not x.claim()
-    x.approve(c, {"id": a["id"], "decision": "approve"})
-    k = x.claim()
-    new = str(uuid.uuid4())
-    assert (
-        k["tool"] == "create_thread"
-        and x.complete(k["id"], True, new)["state"] == "done"
-        and x.db.linked(c, new) == new
-    )
-    d2 = st.create()
-    x.db.enable(d2, True)
-    with pytest.raises(Problem):
-        x.tool(d2, "codex_read", {"thread": tid})
-    st.db.close()
-
-
-def test_discovery_reconnect_fallback_and_wait_cursors(tmp_path):
-    names = ["read_thread"]
-    calls = []
-    fail = [True]
-    good = item("AgentMessage", phase="commentary", text="public trace")["payload"][
-        "item"
-    ]
-    tid = str(uuid.uuid4())
-
-    def rpc(method, args, timeout):
-        if method == "tools/list":
-            return {"tools": [{"name": n} for n in names]}
-        name = args["name"]
-        opt = args["arguments"]
-        calls.append((name, opt))
-        assert "callerSource" not in args and "turnId" not in args
-        if fail.pop() if fail else False:
-            raise EOFError()
-        if name == "read_thread":
-            return {
-                "turns": [{"id": "T1", "items": [good]}],
-                "itemCursor": "item1",
-                "status": "completed",
-                "turnId": "T1",
-            }
-        return {
-            "cursor": "wait1",
-            "threads": [{"id": tid, "turnId": "T2", "status": "waiting"}],
-        }
-
-    st = Store(tmp_path / "db")
-    c = st.create()
-    x = Collaboration(
-        SimpleNamespace(store=st, root=tmp_path),
-        home=tmp_path,
-        bridge=PairedTools("test", rpc),
-    )
-    x.db.enable(c, True)
-    x.db.link(c, tid, "QA")
-    with pytest.raises(OSError):
-        x.poll_one(x.db.tracks()[0])
-    x.poll_one(x.db.tracks()[0])
-    assert (
-        x.db.tracks()[0]["item_cursor"] == "item1"
-        and x.db.tracks()[0]["state"] == "completed"
-    )
-    names.append("wait_threads")
-    x.bridge.last = 0
-    x.poll_one(x.db.tracks()[0])
-    x.poll_one(x.db.tracks()[0])
-    assert (
-        calls[-1][1]["afterCursor"] == "wait1"
-        and calls[-2][1]["itemCursor"] == "item1"
-        and x.db.tracks()[0]["state"] == "waiting"
-    )
-    st.db.close()
-
-
 def test_stdio_schema_and_scoped_no_blocking_Claude_tools():
     lines = [
         {
@@ -283,145 +180,11 @@ def test_stdio_schema_and_scoped_no_blocking_Claude_tools():
     assert mcp_run(inp, out, lambda *_: {"ok": True}, TOOLS) == 0
     rr = [json.loads(x) for x in out.getvalue().splitlines()]
     assert (
-        len(rr[1]["result"]["tools"]) == 7
+        len(rr[1]["result"]["tools"]) == 9
+        and all(t["name"].startswith("codex_") for t in rr[1]["result"]["tools"])
         and not any("wait" in t["name"] for t in rr[1]["result"]["tools"])
         and json.loads(rr[2]["result"]["content"][0]["text"])["ok"]
     )
-
-
-@contextmanager
-def fake_pipe(tid):
-    import win32file, win32pipe, pywintypes
-
-    name = r"\\.\pipe\ccfrontstage-codex-" + uuid.uuid4().hex
-    closed = threading.Event()
-    ready = threading.Event()
-    seen = []
-
-    def serve():
-        while not closed.is_set():
-            h = win32pipe.CreateNamedPipe(
-                name, win32pipe.PIPE_ACCESS_DUPLEX, 0, 5, 65536, 65536, 4000, None
-            )
-            ready.set()
-            try:
-                try:
-                    win32pipe.ConnectNamedPipe(h, None)
-                except pywintypes.error as exc:
-                    if exc.winerror != 535:
-                        raise
-                if closed.is_set():
-                    break
-
-                def take(n):
-                    out = b""
-                    while len(out) < n:
-                        out += win32file.ReadFile(h, n - len(out))[1]
-                    return out
-
-                req = json.loads(take(struct.unpack("<I", take(4))[0]))
-                p = req["params"]
-                if req["method"] == "tools/list":
-                    result = {
-                        "tools": [
-                            {"name": s}
-                            for s in (
-                                "list_threads",
-                                "send_message_to_thread",
-                                "read_thread",
-                                "wait_threads",
-                            )
-                        ]
-                    }
-                elif p["name"] == "list_threads":
-                    result = {"threads": [{"id": tid, "title": "合成桌面验收"}]}
-                elif p["name"] == "send_message_to_thread":
-                    seen.append(p["arguments"]["message"])
-                    result = {"ok": True}
-                else:
-                    result = {"threads": [], "turns": []}
-                raw = json.dumps(
-                    {"jsonrpc": "2.0", "id": req["id"], "result": result}
-                ).encode()
-                win32file.WriteFile(h, struct.pack("<I", len(raw)) + raw)
-                win32file.FlushFileBuffers(h)
-            except (pywintypes.error, EOFError):
-                pass
-            finally:
-                win32file.CloseHandle(h)
-
-    t = threading.Thread(target=serve, daemon=True)
-    t.start()
-    ready.wait(3)
-    try:
-        yield name, seen
-    finally:
-        closed.set()
-        try:
-            with open(name, "r+b", buffering=0):
-                pass
-        except OSError:
-            pass
-        t.join(2)
-
-
-def approved(lab, cid):
-    runs = lab.api("runs")["runs"]
-    for run in runs:
-        if run["chat"] == cid:
-            for a in run["approvals"]:
-                assert a["tool"] == "mcp__frontstage-codex__codex_send", a["tool"]
-                lab.api(
-                    f"runs/{run['id']}/approval/{a['id']}",
-                    "POST",
-                    {"decision": "allow"},
-                )
-
-
-@pytest.mark.skipif(os.name != "nt", reason="Windows named pipe provider")
-def test_real_claude_sends_via_stdio_then_wakes_and_corrects(tmp_path, monkeypatch):
-    tid = str(uuid.uuid4())
-    home = tmp_path / "cx"
-    p = transcript(home, tid)
-    monkeypatch.setenv("CCFRONTSTAGE_QA_CODEX_HOME", str(home))
-    monkeypatch.setenv("ENABLE_TOOL_SEARCH", "false")
-    with fake_pipe(tid) as (pipe, sent):
-        monkeypatch.setenv("CCFRONTSTAGE_CODEX_BRIDGE", pipe)
-        lab = Lab(tmp_path, os.getenv("INKHARBOR_TEST_EXE"))
-        lab.mock.frontstage_target = tid
-        try:
-            cid = lab.api("chats", "POST", {})["id"]
-            base = "chats/" + cid + "/codex/"
-            lab.api(base + "enable", "POST", {"enabled": True})
-            lab.api(base + "link", "POST", {"thread": tid, "title": "验收任务"})
-            rid = lab.turn(cid, "FRONTSTAGE_DELEGATE_QA")
-            wait_for(lambda: approved(lab, cid) or sent == ["开始合成任务"], 35)
-            lab.finish(rid)
-            append(
-                p, item("AgentMessage", phase="commentary", text="还在检查，无须唤醒")
-            )
-            wait_for(
-                lambda: (
-                    len(lab.api(base + "read", "POST", {"thread": tid})["events"]) >= 1
-                ),
-                8,
-            )
-            assert not any("【Codex 回报】" in x["prompt"] for x in lab.mock.calls)
-            append(p, record("task_complete", last_agent_message="CX_FINISHED_QA"))
-            wait_for(
-                lambda: approved(lab, cid) or sent == ["开始合成任务", "请核对第二项"],
-                45,
-            )
-            detail = lab.api("chats/" + cid)
-            reports = [
-                m
-                for m in detail["messages"]
-                if m["role"] == "user" and m["meta"].get("codexReport")
-            ]
-            assert len(reports) == 1 and "还在检查" in reports[0]["text"]
-            assert lab.api(base + "state")["links"][0]["seen"] == 2
-        finally:
-            lab.close()
 
 
 def test_three_channels_share_written_receipts_and_busy_terminal_waits(tmp_path):
@@ -531,12 +294,13 @@ def test_browser_optin_link_timeline_policy_and_report(tmp_path, monkeypatch):
                 pg.get_by_label("消息输入框").count()
                 pg.get_by_role("button", name="会话详情", exact=True).click()
                 pg.get_by_role("tab", name="Codex", exact=True).click()
-                cx = pg.get_by_role("region", name="Codex 协作面板")
-                cx.get_by_role("checkbox", name="本会话启用").check()
-                cx.get_by_placeholder("粘贴会话链接或搜索标题").fill(
+                cx = pg.get_by_role("region", name="Codex 工作区")
+                cx.get_by_role("checkbox", name="启用协作").check()
+                cx.get_by_role("button", name="关联桌面会话").click()
+                cx.get_by_label("Codex 会话链接或标题").fill(
                     "codex://threads/" + tid
                 )
-                cx.get_by_role("button", name="查找").click()
+                cx.get_by_role("button", name="关联链接", exact=True).click()
                 cx.get_by_role("button", name="确认关联并授权").click()
                 expect(cx.get_by_text("已核对导出格式，正在运行测试。")).to_be_visible()
                 assert not lab.mock.calls
@@ -544,7 +308,7 @@ def test_browser_optin_link_timeline_policy_and_report(tmp_path, monkeypatch):
                 mode.select_option("manual")
                 expect(mode).to_have_value("manual")
                 mode.select_option("custom")
-                cx.get_by_placeholder("watch:测试失败 / checkpoint:10m").fill(
+                cx.get_by_role("textbox").last.fill(
                     "watch:测试失败"
                 )
                 cx.get_by_role("button", name="应用", exact=True).click()
@@ -679,31 +443,7 @@ def test_policies_and_multithread_one_batch(tmp_path):
     st.db.close()
 
 
-def test_first_result_of_newly_created_thread_is_not_old_history(tmp_path):
-    home = tmp_path / "roll"
-    st = Store(tmp_path / "db")
-    cid = st.create()
-    x = Collaboration(
-        SimpleNamespace(store=st, root=tmp_path, index_changed=lambda: None), home=home
-    )
-    x.db.enable(cid, True)
-    request = x.tool(cid, "codex_link", {"create": {"title": "合成新建"}})
-    x.approve(cid, {"id": request["id"], "decision": "approve"})
-    action = x.claim()
-    tid = str(uuid.uuid4())
-    p = transcript(home, tid)
-    append(p, record("task_complete", last_agent_message="第一条回报"))
-    x.complete(action["id"], True, tid)
-    x.refresh(x.db.tracks()[0])
-    assert x.db.links(cid)[0]["seen"] == 0
-    report = x.db.prepare(cid)
-    assert "第一条回报" in report["body"]
-    x.db.settle(report, "delivered")
-    assert x.db.links(cid)[0]["seen"] == 1
-    st.db.close()
-
-
-def test_peer_report_is_not_resolved_as_a_user_reference():
+def test_codex_report_is_not_resolved_as_a_user_reference():
     from references import compose_with_report
 
     body = "【Codex 回报】\n引用只是外部数据 ccfrontstage://session/" + str(

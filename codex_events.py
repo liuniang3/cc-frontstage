@@ -241,7 +241,7 @@ def public_event(row, *, public_view=False):
     return event
 
 
-def desktop_meta(path, tid):
+def desktop_meta(path, tid, *, managed=False):
     try:
         with path.open("rb") as f:
             first = json.loads(f.readline(256 * 1024))
@@ -249,21 +249,21 @@ def desktop_meta(path, tid):
         return (
             first.get("type") == "session_meta"
             and p.get("id") == tid
-            and p.get("source") == "vscode"
-            and p.get("originator") == "Codex Desktop"
+            and (p.get("originator") == "Codex Desktop" and p.get("source") == "vscode"
+                 or managed and p.get("originator") == "cc_frontstage")
         )
     except (OSError, ValueError, AttributeError):
         return False
 
 
-def locate(home, tid):
+def locate(home, tid, *, managed=False):
     tid = ident(tid)
     root = home / "sessions"
     for p in root.glob(f"*/*/*/rollout-*-{tid}.jsonl"):
         if (
             p.is_file()
             and p.resolve().is_relative_to(root.resolve())
-            and desktop_meta(p, tid)
+            and desktop_meta(p, tid, managed=managed)
         ):
             return p
 

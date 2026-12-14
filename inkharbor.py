@@ -115,14 +115,14 @@ class Handler(BaseHTTPRequestHandler):
         u = urlsplit(self.path)
         p = u.path
         method = self.command
-        broker = re.fullmatch(r"/frontstage/codex/(peer|[0-9a-f-]{36})", p)
+        broker = re.fullmatch(r"/frontstage/codex/([0-9a-f-]{36})", p)
         if broker and method == "POST":
             cx = self.server.desk.codex; cid = broker[1]
             if not cx.authorized(cid, self.headers.get("Authorization", "")):
                 raise Problem("协作连接未授权。", 403)
             body = self.body(); args = body.get("arguments") or {}
             if not isinstance(args, dict): raise Problem("参数无效。")
-            result = cx.peer(body.get("name"), args) if cid == "peer" else cx.tool(cid, body.get("name"), args)
+            result = cx.tool(cid, body.get("name"), args)
             return self.reply(200, result)
         if p.startswith("/api/"):
             provided = self.headers.get("Authorization", "").encode("utf-8")

@@ -1816,7 +1816,7 @@ function App() {
           {detailsMode !== "full" && <div className="dshDetailsResize" role="separator" aria-label="调整右侧面板宽度" title="拖动调整右侧面板宽度，双击恢复默认"
             aria-orientation="vertical" tabIndex={0} onPointerDown={resizeDetails} onPointerMove={resizeDetails}
             onPointerUp={resizeDetails} onPointerCancel={resizeDetails} onDoubleClick={() => persistDetailsWidth(0)} onKeyDown={resizeDetailsKeys}/>}
-          <SessionDetails codex={<CodexPanel key={cid} cid={cid} api={api} notify={notify}/>} copyResume={async command => { try { await navigator.clipboard.writeText(command); notify("已复制 PowerShell 续聊命令。"); } catch (e) { notify(e.message); } }}
+          <SessionDetails codex={<CodexPanel key={cid} cid={cid} api={api} notify={notify} Dialog={Modal}/>} copyResume={async command => { try { await navigator.clipboard.writeText(command); notify("已复制 PowerShell 续聊命令。"); } catch (e) { notify(e.message); } }}
             terminal={<NativeTerminal api={api} detail={detail} health={health} options={{ model: draft.model, effort: draft.effort }} beforeStart={() => optionWrites.current.get(cid)}
               status={nativeTerminal} changed={()=>Promise.allSettled([healthRefresh(),load(detail.id),listRefresh()])}/>}
             key={cid} detail={detail} width={detailsWidth} tab={detailsTab} setTab={showDetailsTab}
