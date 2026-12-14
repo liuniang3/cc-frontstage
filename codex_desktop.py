@@ -5,7 +5,7 @@ import os
 import threading
 import time
 
-from codex_events import ident, tidy
+from codex_events import ident, reverse_lines, tidy
 from engine import Problem
 
 
@@ -16,6 +16,23 @@ def open_desktop(tid=None):
     except (AttributeError, OSError):
         raise Problem("请安装或打开 Codex 桌面端。", 409) from None
     return {"opened": True}
+
+
+def desktop_title(home, tid):
+    try:
+        for line in reverse_lines(home / "session_index.jsonl"):
+            if tid.encode() not in line:
+                continue
+            try:
+                row = json.loads(line)
+            except ValueError:
+                continue
+            if row.get("id") == tid:
+                title = tidy(row.get("thread_name") or row.get("title"), 160)
+                if title:
+                    return title
+    except FileNotFoundError:
+        pass
 
 
 def desktop_index(home, query=""):

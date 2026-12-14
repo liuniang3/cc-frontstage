@@ -12,8 +12,8 @@ from uuid import uuid4
 
 from codex_app_events import event
 from codex_app_server import Disconnected
-from codex_desktop import desktop_index, open_desktop, watch_directory, DesktopPresence
-from codex_events import ident, locate, tail, tidy, LABELS, SENSITIVE
+from codex_desktop import desktop_index, desktop_title, open_desktop, watch_directory, DesktopPresence
+from codex_events import desktop_snapshot, ident, locate, tail, tidy, LABELS, SENSITIVE
 from codex_journal import Journal, policy
 from codex_workspace import Workspace, options
 from engine import Problem
@@ -52,6 +52,8 @@ class Collaboration:
         self.endpoint = None
         self.last_clean = 0
         self.last_search = {}
+        self.snapshots = {}
+        self.title_checks = {}
         self.holds = {}
         self.pending_state = {}
         self.presence = DesktopPresence()
@@ -315,7 +317,7 @@ class Collaboration:
             return self.panel(cid)
         if op == 'forward':
             seq = int(a.get('seq', 0))
-            if not self.db.get('select 1 from cx_events where thread=? and seq=?', (tid, seq)):
+            if not self.db.get('select 1 from cx_visible where thread=? and seq=?', (tid, seq)):
                 raise Problem('这条事件已过期。', 404)
             with self.db.lock, self.db.db:
                 self.db.db.execute('update cx_links set force_seq=? where chat=? and thread=?', (seq, cid, tid))
@@ -414,16 +416,30 @@ class Collaboration:
                 return
             path = Path(l['path']) if l['path'] else None
             now = self.clock()
+            if not l['title'] or l['title'] == tid:
+                index = self.home / 'session_index.jsonl'
+                if index.is_file() and self.title_checks.get(tid) != (stamp := index.stat().st_mtime_ns):
+                    if title := desktop_title(self.home, tid):
+                        self.db.update_thread(tid, title=title)
+                    self.title_checks[tid] = stamp
             first = path is None
             if path is None or not path.is_file():
                 if now - self.last_search.get(tid, -3600) < 20:
                     return
                 self.last_search[tid] = now
                 path = locate(self.home, tid, managed=l['origin'] == 'frontstage')
-            if not path or (not first and path.stat().st_size == l['offset']):
+            if not path:
                 return
-            offset, rows = tail(path, l['offset'])
-            self.db.record(tid, rows, path=path, offset=offset, baseline=first and l['offset'] is None, now=now)
+            size = path.stat().st_size
+            offset = l['offset']
+            backfill = self.snapshots.get(tid) != path or (offset or 0) > size
+            if not backfill and size == offset:
+                return
+            offset, rows = tail(path, offset)
+            snapshot = desktop_snapshot(path, offset) if backfill else {}
+            self.db.record(tid, rows, path=path, offset=offset, baseline=first and l['offset'] is None,
+                           now=now, snapshot=snapshot)
+            self.snapshots[tid] = path
 
     def pending_mode(self, cid):
         d = self.desk

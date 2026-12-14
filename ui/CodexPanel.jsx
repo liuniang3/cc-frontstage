@@ -43,16 +43,35 @@ function Settings({ values, models, effectiveModel, set, busy, needsFull }) {
   </div>;
 }
 
+function ThreadStatus({link}) {
+  const { last = {}, modelContextWindow: limit } = link.usage;
+  const used = last.totalTokens;
+  const percent = Number.isFinite(used) && limit > 0 ? 100 * used / limit : null;
+  const title = link.title === link.id ? 'Codex 会话' : link.title;
+  const model = [link.model || '模型未报告', efforts[link.effort] || link.effort].filter(Boolean).join(' · ');
+  return <div className="cxStatus" data-state={link.state} role="group" aria-label="Codex 会话状态">
+    <div><b role="status"><Activity size={14}/>{states[link.state] || link.state}</b>
+      <strong title={link.title}>{title}</strong></div>
+    <div className="cxRuntime"><span title={model}>{model}</span><small>{owners[link.ownership]}</small></div>
+    <div className="cxUsage" title={`最近一次输入 ${fmt(last.inputTokens)} · 缓存 ${fmt(last.cachedInputTokens)} · 输出 ${fmt(last.outputTokens)}`}>
+      <span>上下文{percent !== null && ` ${percent.toFixed(1)}%`}</span>
+      {percent !== null && <meter aria-label="上下文占用" min="0" max={limit} value={used}/>}
+      <span>{used == null && !limit ? '暂无数据' : `${fmt(used)} / ${fmt(limit)}`}</span>
+    </div>
+  </div>;
+}
+
 function EventRow({row, forward}) {
   const { kind, text, data = {} } = row;
   const command = kind === 'command';
   return <li data-tier={row.tier} data-kind={kind} data-live={row.live || undefined}><span className="cxDot"/>
     <div className="cxEventBody"><div className="cxEventHead"><b>{row.title}</b>{row.live ? <small className="cxLive">实时</small> : <small>#{row.seq}</small>}
+      {kind === 'turn_completed' && data.durationMs != null && <small>{(data.durationMs / 1000).toLocaleString('zh-CN', {maximumFractionDigits: 2})} 秒</small>}
       {!!row.seq && <button type="button" onClick={() => forward(row.seq)} aria-label={`立即转给 Claude #${row.seq}`} title="立即转给 Claude"><Send size={12}/></button>}
     </div>
     {command ? <details><summary>{text || '查看命令'}{data.status && row.live ? ' · 运行中' : ''}</summary><pre>{data.output || text}</pre></details>
       : kind === 'reasoning_summary' ? <details open={row.live || undefined}><summary>查看推理摘要</summary><p>{text}</p></details>
-      : (kind === 'final_answer' || kind === 'commentary' || kind === 'plan') && text ? <div className="md cxMarkdown"><Markdown remarkPlugins={[remarkGfm]} skipHtml components={{ img: ({alt}) => alt || '' }}>{text}</Markdown></div>
+      : ['final_answer', 'commentary', 'plan', 'turn_completed'].includes(kind) && text ? <div className="md cxMarkdown"><Markdown remarkPlugins={[remarkGfm]} skipHtml components={{ img: ({alt}) => alt || '' }}>{text}</Markdown></div>
       : text && <p>{text}</p>}
     {data.steps?.length > 0 && <ol className="cxPlan">{data.steps.map((i, j) => <li key={j}><small>{stepStates[i.status] || i.status}</small> {i.step}</li>)}</ol>}
     {data.files?.length > 0 && <ul className="cxFiles">{data.files.map((i, j) => <li key={j}><code>{i.path}</code></li>)}</ul>}
@@ -172,10 +191,9 @@ export function CodexPanel({cid, api, notify, Dialog}) {
   if (!status) return <div className="cxPanel"><p>正在加载 Codex 工作区…</p></div>;
   const visible = older ? pageEvents : pageEvents.slice(-60);
   const divider = visible.findLast(x => x.seq <= (link?.seen || 0))?.seq;
-  const total = link?.usage.total || {};
-  const current = link?.usage.last || {};
   const currentPlan = pageEvents.findLast(r => r.kind==='plan' && r.data.steps?.length);
   return <section className="cxWorkspace" aria-label="Codex 工作区">
+    {enabled && link && <ThreadStatus link={link}/>}
     <div className="cxPanel" ref={scroller} onScroll={e => {const x=e.currentTarget; stick.current=x.scrollHeight-x.clientHeight-x.scrollTop < 40}}>
       <header><div><small className="cxEyebrow">CLAUDE × CODEX</small><h3><GitBranch size={18}/> Codex 工作区</h3></div>
         <label className="cxToggle"><input type="checkbox" checked={enabled} disabled={busy==='enable'} onChange={async e => {const next=e.target.checked;setEnableIntent(next);await act('enable',{enabled:next});setEnableIntent(null)}}/> 启用协作</label>
@@ -216,10 +234,6 @@ export function CodexPanel({cid, api, notify, Dialog}) {
           <label className="cxThreadSelect">Codex 会话<select aria-label="已关联的 Codex 会话" value={tid} onChange={e=>select(e.target.value)}>
             {['frontstage','desktop'].map(o=>status.links.some(r=>r.origin===o)&&<optgroup key={o} label={o==='frontstage'?'工作台创建':'桌面关联'}>{status.links.filter(r=>r.origin===o).map(r=><option value={r.id} key={r.id}>{r.title} · {states[r.state] || r.state}</option>)}</optgroup>)}
           </select></label>
-          <div className="cxStatus"><b><Activity size={14}/>{states[link.state] || link.state}</b><span>{[link.model, efforts[link.effort] || link.effort, owners[link.ownership]].filter(Boolean).join(' · ')}</span></div>
-          {!!(total.totalTokens || link.tokens) && <div className="cxUsage" title={`本次输入 ${fmt(current.inputTokens)} · 缓存 ${fmt(current.cachedInputTokens)} · 输出 ${fmt(current.outputTokens)}`}>
-            <span>{fmt(total.totalTokens || link.tokens)} tokens</span>{link.usage.modelContextWindow && <span>上下文 {fmt(current.totalTokens)} / {fmt(link.usage.modelContextWindow)}</span>}
-          </div>}
           <div className="cxTools">
             {link.ownership==='desktop' ? <><button type="button" disabled={!!busy} onClick={()=>act('takeover',{thread:tid})}>{link.origin==='frontstage'?'尝试交还给 Claude':'接管写入'}</button><button type="button" onClick={()=>act('open',{thread:tid})}>在 Codex 中打开 <ArrowUpRight size={13}/></button></> : <button type="button" disabled={!!busy || link.ownership==='releasing'} onClick={()=>act('handoff',{thread:tid})}>在 Codex 中接手 <ArrowUpRight size={13}/></button>}
             {moving && <button type="button" onClick={()=>act('interrupt',{thread:tid})}><Square size={12}/>中断</button>}

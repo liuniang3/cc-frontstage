@@ -36,11 +36,28 @@ LABELS = dict(
     context="运行设置",
     needs_attention="需要处理",
     final_answer="最终回复",
-    turn_completed="已完成",
+    turn_completed="本轮结束",
     turn_failed="出错",
     turn_interrupted="已中止",
     stalled="暂时无进展",
 )
+BOUNDARIES = {
+    "task_started": "turn_started",
+    "turn_started": "turn_started",
+    "task_complete": "turn_completed",
+    "turn_completed": "turn_completed",
+    "turn_aborted": "turn_interrupted",
+    "turn_failed": "turn_failed",
+    "error": "turn_failed",
+    "request_user_input": "needs_attention",
+    "exec_approval_request": "needs_attention",
+    "apply_patch_approval_request": "needs_attention",
+}
+STATES = {
+    "turn_started": "running", "turn_completed": "completed", "turn_failed": "failed",
+    "turn_interrupted": "interrupted", "stalled": "stalled", "needs_attention": "waiting",
+}
+
 # Only display public summaries and short previews. Never show secret-bearing shell input or output.
 SENSITIVE = re.compile(
     r"(?i)-----BEGIN [A-Z ]*PRIVATE KEY-----|\b(?:Bearer|Basic)\s+\S+|\b(?:gh[pousr]_|github_pat_|sk-[\w-]{8}|AKIA[0-9A-Z]{12})|(?:[?&]|\b)(?:[^\s=:]{0,40}(?:token|password|api[_-]?key|secret)|authorization|cookie)\s*[=:]|(?:\.credentials(?:\.json)?|[/\\]auth\.json)\b|https?://[^\s/]+:[^\s/@]+@"
@@ -91,12 +108,13 @@ def public_event(row, *, public_view=False):
     text = ""
     item = {}
     tier = None
-    if k == "turn_context":
+    if k == "turn_context" or (k == "event_msg" and t == "thread_settings_applied"):
         kind = "context"
-        d = {
-            a: tidy(p.get(b), 96) for a, b in [("model", "model"), ("effort", "effort")]
-        }
-        text = " · ".join(filter(None, d.values()))
+        settings = p if k == "turn_context" else p.get("thread_settings") or {}
+        d = {"model": tidy(settings.get("model"), 96),
+             "effort": tidy(settings.get("reasoning_effort") or settings.get("effort"), 96)}
+        if not any(d.values()):
+            return
     elif k != "event_msg":
         return
     elif t == "item_completed":
@@ -190,28 +208,23 @@ def public_event(row, *, public_view=False):
     elif t == "token_count":
         kind = "token_usage"
         info = p.get("info") or {}
-        u = info.get("total_token_usage") or {}
-        d = {
-            k: v
-            for k, v in u.items()
-            if k
-            in ("input_tokens", "output_tokens", "cached_input_tokens", "total_tokens")
-            and type(v) == int
-        }
-        text = str(d.get("total_tokens", ""))
+        names = {"input_tokens": "inputTokens", "output_tokens": "outputTokens",
+                 "cached_input_tokens": "cachedInputTokens", "total_tokens": "totalTokens",
+                 "reasoning_output_tokens": "reasoningOutputTokens"}
+        for part in ("last", "total"):
+            raw = info.get(part + "_token_usage") or {}
+            d[part] = {dst: raw[src] for src, dst in names.items() if type(raw.get(src)) is int}
+        if not d["last"]:
+            return  # A rate-limit-only notification must not clear the last real sample.
+        if type(info.get("model_context_window")) is int:
+            d["modelContextWindow"] = info["model_context_window"]
     else:
-        kind = {
-            "task_started": "turn_started",
-            "task_complete": "turn_completed",
-            "turn_aborted": "turn_interrupted",
-            "turn_failed": "turn_failed",
-            "error": "turn_failed",
-            "request_user_input": "needs_attention",
-            "exec_approval_request": "needs_attention",
-            "apply_patch_approval_request": "needs_attention",
-        }.get(t)
+        kind = BOUNDARIES.get(t)
         if not kind:
             return
+        duration = p.get("duration_ms", p.get("durationMs"))
+        if kind == "turn_completed" and type(duration) is int:
+            d["durationMs"] = duration
         text = tidy(
             p.get("last_agent_message")
             if kind == "turn_completed"
@@ -266,6 +279,66 @@ def locate(home, tid, *, managed=False):
             and desktop_meta(p, tid, managed=managed)
         ):
             return p
+
+
+def reverse_lines(path, end=None, block=64 * 1024):
+    """Complete JSONL records, newest first. Skip a partial EOF and oversized opaque rows."""
+    with path.open("rb") as f:
+        pos = path.stat().st_size if end is None else end
+        carry = None  # No terminating newline yet.
+        while pos:
+            n = min(pos, block)
+            pos -= n
+            f.seek(pos)
+            parts = f.read(n).split(b"\n")
+            for i in range(len(parts) - 1, -1, -1):
+                if carry is not None:
+                    carry = parts[i] + carry if len(parts[i]) + len(carry) <= 1024 * 1024 else None
+                if i or not pos:
+                    if carry:
+                        yield carry
+                    carry = b""
+
+
+def status_fields(event):
+    d = event["data"]
+    if event["kind"] == "context":
+        return {k: v for k, v in d.items() if v}
+    if event["kind"] == "token_usage":
+        return {"usage": json.dumps(d), "tokens": d["total"].get("totalTokens", 0)}
+    return {}
+
+
+ROW_TYPES = re.compile(rb'"type"\s*:\s*"(\w+)"')
+STATUS_FIELDS = {"turn_context": "model", "thread_settings_applied": "model", "token_count": "usage",
+                 **dict.fromkeys(BOUNDARIES, "state")}
+
+
+def desktop_snapshot(path, end):
+    """Backfill status only. Each field uses its newest record, not the last 512 KiB."""
+    fields = {}
+    for line in reverse_lines(path, end):
+        # Skip response_item, message and tool bodies before decoding JSON.
+        types = ROW_TYPES.findall(line[:256])
+        if not types or types[0] not in (b"turn_context", b"event_msg"):
+            continue
+        kind = types[1] if types[0] == b"event_msg" and len(types) > 1 else types[0]
+        field = STATUS_FIELDS.get(kind.decode("ascii"))
+        if not field or field in fields:
+            continue
+        try:
+            e = public_event(json.loads(line))
+        except (ValueError, TypeError, AttributeError):
+            continue
+        if not e:
+            continue
+        if e["kind"] in STATES:
+            fields.update(state=STATES[e["kind"]], turn=e["turn"])
+        else:
+            fields.update(status_fields(e))
+        if "model" in fields and "state" in fields and "usage" in fields:
+            break
+    return fields
 
 
 def tail(path, offset, initial=512 * 1024, budget=1024 * 1024):

@@ -123,6 +123,84 @@ def test_offsets_provenance_partial_lines_and_reopen(tmp_path):
     assert locate(tmp_path, t) is None
 
 
+def test_desktop_status_backfills_unchanged_large_rollout_and_tracks_live_settings(tmp_path, monkeypatch):
+    from codex_events import reverse_lines
+    p = tmp_path / "split"
+    p.write_bytes(b"one\nsecond\nthree\nunfinished")
+    for block in (1, 2, 4, 7, 50):
+        assert list(reverse_lines(p, block=block)) == [b"three", b"second", b"one"]
+    tid = str(uuid.uuid4())
+    p = transcript(tmp_path, tid)
+    context = {"type": "turn_context", "payload": {"model": "older", "effort": "low"}}
+    settings = record("thread_settings_applied", thread_settings={"model": "current", "reasoning_effort": "max"})
+    sample = record("token_count", info={"total_token_usage": {"total_tokens": 695000000},
+                    "last_token_usage": {"total_tokens": 12700, "cached_input_tokens": 5300},
+                    "model_context_window": 200000})
+    append(p, record("task_started"), context, sample, settings,
+           {"type": "response_item", "payload": {"opaque": "x" * 2200000}})
+    index = tmp_path / "session_index.jsonl"
+    append(index, {"id": tid, "thread_name": "旧标题"}, {"id": tid, "thread_name": "工作区检查"})
+    desk = SimpleNamespace(root=tmp_path, store=Store(tmp_path / "db"))
+    cid = desk.store.create()
+    x = Collaboration(desk, home=tmp_path)
+    x.db.enable(cid, True)
+    x.link_thread(cid, tid, tid)
+    def check():
+        row = x.work.present(x.db.links(cid))[0]
+        assert (row["title"], row["state"], row["model"], row["effort"]) == ("工作区检查", "running", "current", "max")
+        assert row["usage"]["last"] == {"totalTokens": 12700, "cachedInputTokens": 5300}
+        assert row["usage"]["modelContextWindow"] == 200000 and row["head"] == 0
+        assert not x.db.read(cid, tid, full=True)["events"]
+    check()
+    # Simulate a 1.13.1 link already at EOF. The first refresh alone repairs it.
+    x.db.update_thread(tid, title=tid, model="", effort="", usage="{}", state="completed")
+    x = Collaboration(desk, home=tmp_path)
+    x.refresh({"id": tid})
+    check()
+    monkeypatch.setattr("codex_collab.desktop_snapshot", lambda *a: pytest.fail("rescanned history"))
+    x.refresh({"id": tid})
+    append(p, context, record("token_count", info=None))
+    x.refresh({"id": tid})
+    assert x.db.thread(tid)["model"] == "older"
+    append(p, settings)
+    x.refresh({"id": tid})
+    check()
+    x.db.update_thread(tid, owner="workbench", model="managed")
+    append(p, context)
+    x.refresh({"id": tid})
+    assert x.db.thread(tid)["model"] == "managed"
+    desk.store.db.close()
+
+
+def test_desktop_completion_once_across_pages_reports_and_legacy_rows(tmp_path):
+    st = Store(tmp_path / "db")
+    cid, tid = st.create(), str(uuid.uuid4())
+    j = Journal(st)
+    j.enable(cid, True)
+    j.link(cid, tid, "任务")
+    text = "**最终结论**"
+    j.record(tid, [public_event(item("AgentMessage", phase="final_answer", text=text))])
+    j.record(tid, [public_event(record("task_complete", last_agent_message=text, duration_ms=2340))])
+    end, = j.read(cid, tid, since=1)["events"]
+    assert end["text"] == "" and end["data"]["durationMs"] == 2340 and end["title"] == "本轮结束"
+    # Old versions wrote both the duplicate and raw usage. Retain the original cursor.
+    with st.db:
+        st.db.execute("update cx_events set text=?,title='已完成' where seq=2", (text,))
+        for n, k in enumerate(("token_usage", "context"), 3):
+            st.db.execute("insert into cx_events values(?,?,?,?,?,?,?,?,?,?,?)",
+                          (tid, n, k, k, 0, "用量", "695000000", "{}", "T1", "", 0))
+        st.db.execute("update cx_threads set head=4")
+    page = j.read(cid, tid, full=True)
+    assert page["cursor"] == 4 and [r["text"] for r in page["events"]] == [text, ""]
+    report = j.prepare(cid)
+    assert report["body"].count(text) == 1 and "695000000" not in report["body"]
+    j.settle(report, "delivered")
+    j.record(tid, [public_event(record("task_complete", turn="T2", last_agent_message=text))])
+    assert j.read(cid, tid, 4)["events"][0]["text"] == text
+    assert j.prepare(cid, cause="user")["body"].count(text) == 1
+    st.db.close()
+
+
 def test_watch_coalesce_user_priority_throttle_and_uncertain_cursor(tmp_path):
     st = Store(tmp_path / "db")
     c = st.create()
@@ -268,8 +346,10 @@ def test_browser_optin_link_timeline_policy_and_report(tmp_path, monkeypatch):
     home = tmp_path / "cx"
     p = transcript(home, tid)
     monkeypatch.setenv("CCFRONTSTAGE_QA_CODEX_HOME", str(home))
+    append(home / "session_index.jsonl", {"id": tid, "thread_name": "导出验证"})
     append(
         p,
+        record("task_started"),
         {"type": "turn_context", "payload": {"model": "示例模型", "effort": "low"}},
         item("Plan", text="1. 检查导出格式\n2. 运行验收测试"),
         item("AgentMessage", phase="commentary", text="已核对导出格式，正在运行测试。"),
@@ -280,7 +360,8 @@ def test_browser_optin_link_timeline_policy_and_report(tmp_path, monkeypatch):
             duration_ms=402,
             output="4 passed (synthetic)",
         ),
-        record("token_count", info={"total_token_usage": {"total_tokens": 1460}}),
+        record("token_count", info={"total_token_usage": {"total_tokens": 695000000},
+                                    "last_token_usage": {"total_tokens": 50000}, "model_context_window": 200000}),
     )
     lab = Lab(tmp_path, os.getenv("INKHARBOR_TEST_EXE"))
     try:
@@ -303,6 +384,13 @@ def test_browser_optin_link_timeline_policy_and_report(tmp_path, monkeypatch):
                 cx.get_by_role("button", name="关联链接", exact=True).click()
                 cx.get_by_role("button", name="确认关联并授权").click()
                 expect(cx.get_by_text("已核对导出格式，正在运行测试。")).to_be_visible()
+                status = cx.get_by_role("group", name="Codex 会话状态")
+                expect(status).to_contain_text("导出验证")
+                expect(status).to_contain_text("运行中")
+                expect(status).to_contain_text("示例模型 · 低")
+                expect(status).to_contain_text("上下文 25.0%")
+                expect(cx.locator(".cxMarkdown ol li").first).to_have_css("display", "list-item")
+                expect(cx.locator('[data-kind="context"],[data-kind="token_usage"]')).to_have_count(0)
                 assert not lab.mock.calls
                 mode = cx.get_by_label("关注策略", exact=True)
                 mode.select_option("manual")
@@ -321,6 +409,13 @@ def test_browser_optin_link_timeline_policy_and_report(tmp_path, monkeypatch):
                     for size, w, h in [("宽", 1366, 840), ("窄", 780, 650)]:
                         pg.set_viewport_size({"width": w, "height": h})
                         expect(mode).to_be_visible()
+                        scroller = cx.locator(".cxPanel")
+                        scroller.evaluate("el=>el.scrollTop=0")
+                        y = status.bounding_box()["y"]
+                        scroller.evaluate("el=>el.scrollTop=el.scrollHeight")
+                        expect(status).to_be_in_viewport(ratio=0.99)
+                        assert status.bounding_box()["y"] == y
+                        assert status.evaluate("el=>el.scrollWidth<=el.clientWidth+1")
                         assert cx.evaluate("el=>el.scrollWidth<=el.clientWidth+1")
                         emit(pg, "Codex-面板-" + size + "-" + theme + ".png")
                 pg.set_viewport_size({"width": 1366, "height": 840})
@@ -330,9 +425,13 @@ def test_browser_optin_link_timeline_policy_and_report(tmp_path, monkeypatch):
                     p,
                     record(
                         "task_complete",
-                        last_agent_message="导出检查完成，四项测试通过。",
+                        last_agent_message="导出检查完成，**四项测试通过**。", duration_ms=12500,
                     ),
                 )
+                expect(status).to_contain_text("已完成")
+                done = cx.locator('[data-kind="turn_completed"]')
+                expect(done.locator("strong")).to_have_text("四项测试通过")
+                expect(done).to_contain_text("12.5 秒")
                 wait_for(
                     lambda: any(
                         m["meta"].get("codexReport")

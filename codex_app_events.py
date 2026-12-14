@@ -49,7 +49,9 @@ def turn_event(turn):
     kind = {'completed': 'turn_completed', 'interrupted': 'turn_interrupted',
             'failed': 'turn_failed', 'inProgress': 'turn_started'}.get(turn.get('status'))
     if kind:
-        return event(kind, turn['id'], text=tidy((turn.get('error') or {}).get('message'), 400))
+        duration = turn.get('durationMs')
+        data = {'durationMs': duration} if kind == 'turn_completed' and type(duration) is int else {}
+        return event(kind, turn['id'], text=tidy((turn.get('error') or {}).get('message'), 400), data=data)
 
 
 def plan_event(p):

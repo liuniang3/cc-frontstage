@@ -485,7 +485,7 @@ def test_terminal_hidden_send_busy_queue_and_native_prompts(lab):
             assert lab.api(chat)["messages"][-2]["text"] == queued
             ready()
             box.fill("/model"); send.click()
-            expect(panel.locator(".xterm-rows")).to_contain_text("Enter to save", timeout=10000)
+            expect(panel.locator(".xterm-rows")).to_contain_text(re.compile("enter to save", re.I), timeout=10000)
             ready("false")
             box.fill("DO NOT SELECT MODEL"); send.click()
             expect(box).to_have_value("DO NOT SELECT MODEL")
@@ -734,6 +734,7 @@ def test_active_print_options_attachments_and_same_resident_worker(lab):
             assert lab.api(f"runs/{rid}")["meta"]["replyTo"] == uid
             model_wire = next(c for c in lab.mock.calls if "next model" in c["prompt"])
             assert "sonnet" in model_wire["model"] and model_wire["effort"] == "max"
+            assert "model" not in json.loads(settings.read_bytes())  # stream-json: session only
             assert lab.api(f"runs/{rid}")["meta"]["access"] == "plan"
             expect(btn(pg, "添加材料")).to_be_enabled()
             pg.get_by_label("选择图片或文件").set_input_files({"name":"运行期间.png", "mimeType":"image/png", "buffer":base64.b64decode(PNG)})
@@ -783,9 +784,9 @@ def test_terminal_live_controls_and_saved_attachment_preview(lab):
             from test_turn_recovery import wait_for
             wait_for(lambda: any("LIVE_METER_QA" in call["prompt"] for call in lab.mock.calls), 12)
             pg.get_by_label("模型", exact=True).select_option("sonnet")
-            expect(pg.locator(".composerOptionNote")).to_contain_text("已发送原生 /model")
+            expect(pg.locator(".composerOptionNote")).to_contain_text("原生 /model 会同时设为 Claude Code 新会话的默认模型")
             pg.get_by_label("思考深度", exact=True).select_option("max")
-            expect(pg.locator(".composerOptionNote")).to_contain_text("已发送原生 /effort")
+            expect(pg.locator(".composerOptionNote")).to_contain_text("运行中已排队的消息可能仍按原思考深度")
             pg.get_by_label("工具权限", exact=True).select_option("acceptEdits")
             expect(pg.locator(".composerOptionNote")).to_contain_text("所选权限下次连接终端生效")
             pg.get_by_label("选择图片或文件").set_input_files({"name": "终端 队列图.png", "mimeType": "image/png", "buffer": base64.b64decode(PNG)})
@@ -800,11 +801,22 @@ def test_terminal_live_controls_and_saved_attachment_preview(lab):
             viewer = pg.get_by_role("dialog", name="大图预览")
             expect(viewer.get_by_role("img", name="终端 队列图.png")).to_be_visible()
             pg.keyboard.press("Escape")
-            wire = next(c for c in reversed(lab.mock.calls) if "terminal native image" in c["prompt"] and "sonnet" in c["model"])
-            assert wire["effort"] == "max"
+            queued = next(c for c in lab.mock.calls if "terminal native image" in c["prompt"] and c.get("attachment_types") == ["image/png"])
+            assert "sonnet" in queued["model"]
+            # The native 2.1.346 queue retains the prior effort. Check max on a fresh turn.
+            wait_for(lambda: lab.api(term)["status"] == "idle", 12)
+            box.fill("RECALL_MARKER after idle"); send.click()
+            expect(pg.locator("article.fromClaude").last).to_contain_text("记得：PINE-27。", timeout=15000)
+            fresh = next(c for c in lab.mock.calls if c["prompt"].endswith("RECALL_MARKER after idle") and c["tools"])
+            assert "sonnet" in fresh["model"] and fresh["effort"] == "max"
+            assert json.loads((lab.cfg / "settings.json").read_bytes()).get("model") == "sonnet"
+            wait_for(lambda: lab.api(term)["status"] == "idle", 12)
+            expect(btn(pg, "停止")).to_have_count(0)
+            pg.get_by_label("模型", exact=True).select_option("opus")
+            expect(pg.locator(".composerOptionNote")).to_contain_text("请在原生终端里确认切换")
             btn(pg, "结束终端连接").click()
             expect(btn(pg, "发送")).to_be_visible(timeout=15000)
-            thumb.click()
+            btn(pg, "预览图片：终端 队列图.png").click()
             expect(viewer.get_by_role("img", name="终端 队列图.png")).to_be_visible()
             assert not errors
         finally:

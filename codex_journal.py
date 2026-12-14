@@ -5,7 +5,7 @@ import json
 import re
 import time
 import uuid
-from codex_events import ident, tidy
+from codex_events import LABELS, STATES, ident, status_fields, tidy
 from engine import Problem
 
 DEFAULT = "checkpoint:20m"
@@ -54,6 +54,9 @@ class Journal:
                 for name, spec in additions.items():
                     if name not in columns:
                         self.db.execute(f"alter table {table} add column {name} {spec}")
+            # Keep original sequence numbers and delivery cursors even across 1.13.1 histories.
+            self.db.execute("""create temp view if not exists cx_visible as
+                select * from cx_events where kind not in ('context','token_usage')""")
             # Old desktop draft/provider actions must never be replayed using the new transport.
             if not self.db.execute("select 1 from prefs where key='codexAppServerMigrated'").fetchone():
                 self.db.execute("update cx_actions set state='dismissed' where state in ('queued','draft')")
@@ -114,15 +117,33 @@ class Journal:
     def thread(self, tid):
         return self.get("select * from cx_threads where id=?", (tid,))[0]
 
+    def _update_thread(self, tid, fields):
+        self.db.execute("update cx_threads set " + ",".join(k+"=?" for k in fields) +
+                        " where id=?", (*fields.values(), tid))
+
     def update_thread(self, tid, **fields):
         with self.lock, self.db:
-            self.db.execute("update cx_threads set " + ",".join(k+"=?" for k in fields) +
-                            " where id=?", (*fields.values(), tid))
+            self._update_thread(tid, fields)
 
     def tracks(self):
         return self.get(
             "select distinct t.* from cx_links l join cx_threads t on t.id=l.thread join cx_chats c on c.chat=l.chat where c.enabled"
         )
+
+    def completion(self, tid, seq, row):
+        # Also project legacy rows. A final may precede this page or the last wake cursor.
+        if row["kind"] != "turn_completed":
+            return row
+        row = {**row, "title": LABELS["turn_completed"]}
+        if row["text"]:
+            prev = self.get("""select kind,turn from cx_events where thread=? and seq<?
+                and kind in ('turn_started','turn_completed','turn_interrupted','turn_failed','final_answer')
+                order by seq desc limit 1""", (tid, seq))
+            if prev and prev[0]["kind"] == "final_answer" and (
+                not prev[0]["turn"] or not row["turn"] or prev[0]["turn"] == row["turn"]
+            ):
+                row["text"] = ""
+        return row
 
     def record(
         self,
@@ -134,6 +155,7 @@ class Journal:
         baseline=False,
         item_cursor=None,
         wait_cursor=None,
+        snapshot=None,
         now=None,
     ):
         at = time.time() if now is None else now
@@ -143,7 +165,12 @@ class Journal:
             ).fetchone()[0]
             # Never move past a live event concurrently received from the other source.
             baseline = baseline and head == 0
+            fields = {}
             for e in events:
+                if e["kind"] in ("context", "token_usage"):
+                    fields.update(status_fields(e), activity=at)
+                    continue
+                e = self.completion(tid, head + 1, e)
                 d = e["data"]
                 cur = self.db.execute(
                     "insert or ignore into cx_events values(?,?,?,?,?,?,?,?,?,?,?)",
@@ -164,28 +191,17 @@ class Journal:
                 if not cur.rowcount:
                     continue
                 head += 1
-                k = e["kind"]
-                state = {
-                    "turn_started": "running",
-                    "turn_completed": "completed",
-                    "turn_failed": "failed",
-                    "turn_interrupted": "interrupted",
-                    "stalled": "stalled",
-                    "needs_attention": "waiting",
-                }.get(k)
-                self.db.execute(
-                    "update cx_threads set head=?,activity=?,turn=coalesce(nullif(?,''),turn),state=coalesce(?,state),model=coalesce(?,model),effort=coalesce(?,effort),tokens=coalesce(?,tokens) where id=?",
-                    (
-                        head,
-                        at,
-                        e["turn"],
-                        state,
-                        d.get("model"),
-                        d.get("effort"),
-                        d.get("total_tokens"),
-                        tid,
-                    ),
-                )
+                fields.update(head=head, activity=at)
+                if e["turn"]:
+                    fields["turn"] = e["turn"]
+                if e["kind"] in STATES:
+                    fields["state"] = STATES[e["kind"]]
+            if snapshot:
+                fields.update(snapshot)
+                if fields.get("state") == "running":
+                    fields["activity"] = at
+            if fields:
+                self._update_thread(tid, fields)
             self.db.execute(
                 "update cx_threads set path=coalesce(?,path),offset=coalesce(?,offset),item_cursor=coalesce(?,item_cursor), wait_cursor=coalesce(?,wait_cursor) where id=?",
                 (str(path) if path else None, offset, item_cursor, wait_cursor, tid),
@@ -198,10 +214,10 @@ class Journal:
     def read(self, cid, tid, since=0, full=False, outputs=False):
         tid = self.linked(cid, tid)
         rows = self.get(
-            "select seq,kind,title,tier,text,data,turn,ts from cx_events where thread=? and seq>? and tier>=? order by seq limit 150",
+            "select seq,kind,title,tier,text,data,turn,ts from cx_visible where thread=? and seq>? and tier>=? order by seq limit 150",
             (tid, int(since), 0 if full else 1),
         )
-        rows = [decoded(r) for r in rows]
+        rows = [self.completion(tid, r["seq"], decoded(r)) for r in rows]
         last = rows[-1]["seq"] if rows else int(since)
         if not outputs:
             for r in rows:
@@ -260,12 +276,12 @@ class Journal:
                 if mode == "manual" and not force:
                     continue
                 rows = self.get(
-                    "select seq,tier,kind,title,text from cx_events where thread=? and seq>? and tier>=1 order by seq",
+                    "select seq,tier,kind,title,text,turn from cx_visible where thread=? and seq>? and tier>=1 order by seq",
                     (tid, l["seen"]),
                 )
                 if force and (
                     target := self.get(
-                        "select seq,tier,kind,title,text from cx_events where thread=? and seq=?",
+                        "select seq,tier,kind,title,text,turn from cx_visible where thread=? and seq=?",
                         (tid, force),
                     )
                 ):
@@ -275,6 +291,7 @@ class Journal:
                     )
                 if not rows:
                     continue
+                rows = [self.completion(tid, r["seq"], r) for r in rows]
                 due = any(r["tier"] == 2 for r in rows) or (
                     not working
                     and (

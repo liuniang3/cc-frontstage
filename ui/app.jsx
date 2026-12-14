@@ -532,6 +532,7 @@ function App() {
   const nativeTerminal = terminalLease && terminalView?.lease === terminalLease ? terminalView : null;
   const terminalRunning = nativeTerminal && !nativeTerminal.sessionChanged &&
     ["busy", "running", "working", "waiting_for_input", "needs_attention", "blocked", "waiting"].includes(nativeTerminal.status);
+  const nativeModelNotice = "原生 /model 会同时设为 Claude Code 新会话的默认模型。";
   const terminalPromptReady = !!nativeTerminal?.inputReady;
   const notify = useCallback((s) => {
     T(s);
@@ -1074,8 +1075,12 @@ function App() {
       if (terminalBusy) revealTerminal();
       try {
         const { applied } = await api(`chats/${id}/options`, "POST", { key, value });
-        if (applied === "terminal") note(key === "model" ? "已发送原生 /model；如果终端要求确认，请在右侧操作。" : "已发送原生 /effort。");
-        else if (applied === "live") note(`${field}将在下一次模型请求生效。`);
+        if (applied === "terminal" && key === "model") {
+          const confirm = !terminalRunning && detail?.messages?.some(m => m.role === "assistant");
+          note(`已发送原生 /model。${nativeModelNotice}${confirm ? "请在原生终端里确认切换。" : ""}`);
+        } else if (applied === "terminal") {
+          note(`已发送原生 /effort。${terminalRunning ? "运行中已排队的消息可能仍按原思考深度。" : ""}`);
+        } else if (applied === "live") note(`${field}将在下一次模型请求生效。`);
         else note(`${field}在下一轮新建 CLI 进程时生效。`);
       } catch (e) {
         note(`${e.message} ${field}选择已保留。`);
@@ -1769,7 +1774,7 @@ function App() {
                   onClick={() => send("literal")}>按原文发送</button>}
               </div>}
               <ComposerTools model={draft.model} modelNames={modelNames}
-                modelTitle={terminalBusy ? `使用原生 /model；CLI 可能保存为新会话默认值。当前：${modelNames[draft.model]}` : undefined}
+                modelTitle={terminalBusy ? `${nativeModelNotice}当前：${modelNames[draft.model]}` : undefined}
                 effort={draft.effort} efforts={Object.fromEntries(["auto", ...(health?.efforts || [])].map(k => [k, effortNames[k] || k]))}
                 access={access} accessNames={accessName} accessChoices={permissionModes} legacyAccess={legacyPermissions}
                 accessTitle={accessOptions[access]?.[1] || "遵循原生 Claude Code 权限模式。"} firstFullAccess={!fullConfirmed}
