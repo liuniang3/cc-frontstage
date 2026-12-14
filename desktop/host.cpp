@@ -10,6 +10,8 @@
 #include <shobjidl.h>
 #include <commdlg.h>
 #include <urlmon.h>
+#include <gdiplus.h>
+#include <mmsystem.h>
 #include <atomic>
 #include <deque>
 #include <algorithm>
@@ -34,7 +36,13 @@ struct State {
     HWND window = nullptr;
     HICON icon = nullptr, smallIcon = nullptr;
     bool ownedIcon = false, ownedSmallIcon = false, tray = false, closeToTray = true, ready = false;
-    UINT taskbarCreated = 0;
+    UINT taskbarCreated = 0, taskbarButtonCreated = 0;
+    ComPtr<ITaskbarList3> taskbar;
+    ULONG_PTR graphics = 0;
+    HICON completionIcon = nullptr;
+    unsigned completions = 0, badgeLabel = 0;
+    UINT badgeSize = 0;
+    bool completionSound = false, completionBadge = false;
     int result = 0;
     ShellSpec spec;
     Frame frame;
@@ -46,6 +54,83 @@ struct State {
     ComPtr<ICoreWebView2Controller> ctl;
     ComPtr<ICoreWebView2> view;
 } h;
+
+std::wstring completionDescription() {
+    return std::to_wstring(h.completions) + L" 项任务结束";
+}
+HICON makeCompletionIcon(UINT size, unsigned label) {
+    using namespace Gdiplus;
+    Bitmap bitmap(size, size, PixelFormat32bppARGB);
+    const REAL side = static_cast<REAL>(size);
+    {
+        Graphics draw(&bitmap);
+        draw.Clear(Color(0, 0, 0, 0));
+        draw.SetSmoothingMode(SmoothingModeAntiAlias);
+        draw.SetTextRenderingHint(TextRenderingHintAntiAliasGridFit);
+        const SolidBrush border(Color(255, 248, 246, 255)), fill(Color(255, 89, 54, 184));
+        const SolidBrush text(Color(255, 255, 255, 255));
+        const REAL inset = side / 16;
+        draw.FillEllipse(&border, 0.f, 0.f, side, side);
+        draw.FillEllipse(&fill, inset, inset, side - 2 * inset, side - 2 * inset);
+        FontFamily family(L"Segoe UI");
+        Font font(&family, side * (label < 10 ? .69f : .55f), FontStyleBold, UnitPixel);
+        StringFormat center;
+        center.SetAlignment(StringAlignmentCenter);
+        center.SetLineAlignment(StringAlignmentCenter);
+        center.SetFormatFlags(StringFormatFlagsNoWrap | StringFormatFlagsNoClip);
+        auto value = label < 10 ? std::to_wstring(label) : L"9+";
+        draw.DrawString(value.c_str(), -1, &font, RectF(0.f, -inset / 2, side, side), &center, &text);
+    }
+    HICON icon{};
+    return bitmap.GetHICON(&icon) == Ok ? icon : nullptr;
+}
+void trayAppearance(NOTIFYICONDATAW &d) {
+    d.hIcon = !IsWindowVisible(h.window) && h.completionIcon ? h.completionIcon : h.smallIcon;
+    auto tip = h.completions ? std::wstring(title) + L" · " + completionDescription() : title;
+    wcscpy_s(d.szTip, tip.c_str());
+}
+void refreshCompletion() {
+    const UINT size = MulDiv(16, GetDpiForWindow(h.window), 96);
+    const unsigned label = std::min(10u, h.completions);
+    HICON previous = nullptr;
+    if (h.badgeSize != size || h.badgeLabel != label) {
+        previous = h.completionIcon;
+        h.completionIcon = label && h.graphics ? makeCompletionIcon(size, label) : nullptr;
+        h.badgeSize = size;
+        h.badgeLabel = label;
+    }
+    const bool visible = IsWindowVisible(h.window);
+    unsigned location = 0;
+    if (h.taskbar && visible) {
+        const auto description = completionDescription();
+        if (SUCCEEDED(h.taskbar->SetOverlayIcon(h.window, h.completionIcon,
+                     h.completionIcon ? description.c_str() : nullptr)) && h.completionIcon)
+            location = 16;
+    }
+    if (h.tray) {
+        NOTIFYICONDATAW d{};
+        d.cbSize = sizeof(d);
+        d.hWnd = h.window;
+        d.uID = 1;
+        d.uFlags = NIF_ICON | NIF_TIP | NIF_SHOWTIP;
+        trayAppearance(d);
+        if (Shell_NotifyIconW(NIM_MODIFY, &d) && !visible && h.completionIcon)
+            location = 32;
+    }
+    if (previous) DestroyIcon(previous);
+    // Ready/shortcut/tray bits remain in the low nibble; the count is read on request.
+    status = (status.load() & 15u) | location | (h.completions << 8);
+}
+void clearCompletion() {
+    if (h.completions) {
+        h.completions = 0;
+        refreshCompletion();
+    }
+}
+bool viewingWindow() {
+    return IsWindowVisible(h.window) && !IsIconic(h.window) &&
+           GetAncestor(GetForegroundWindow(), GA_ROOTOWNER) == h.window;
+}
 void show() {
     ShowWindow(h.window, IsIconic(h.window) ? SW_RESTORE : SW_SHOW);
     if (h.ctl)
@@ -54,6 +139,8 @@ void show() {
         FLASHWINFO info{sizeof(info), h.window, FLASHW_TRAY, 2, 0};
         FlashWindowEx(&info);
     }
+    if (viewingWindow()) clearCompletion();
+    else if (h.completions) refreshCompletion();
     if (h.ctl)
         h.ctl->MoveFocus(COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC);
 }
@@ -63,9 +150,8 @@ void tray(bool add) {
     d.hWnd = h.window;
     d.uID = 1;
     d.uFlags = NIF_ICON | NIF_TIP | NIF_MESSAGE | NIF_SHOWTIP;
-    d.hIcon = h.smallIcon;
     d.uCallbackMessage = trayMsg;
-    wcscpy_s(d.szTip, title);
+    trayAppearance(d);
     h.tray = add && Shell_NotifyIconW(NIM_ADD, &d);
     if (!add)
         Shell_NotifyIconW(NIM_DELETE, &d);
@@ -84,6 +170,21 @@ void tray(bool add) {
     }
 }
 void action(int id) {
+    if (id == TaskCompleted) {
+        if (h.completionSound)
+            PlaySoundW(L"SystemAsterisk", nullptr, SND_ALIAS | SND_ASYNC | SND_NODEFAULT | SND_NOSTOP | SND_SYSTEM);
+        if (h.completionBadge && !viewingWindow()) {
+            h.completions = std::min(h.completions + 1, 999999u);
+            refreshCompletion();
+        }
+        return;
+    }
+    if (id == SoundOn || id == SoundOff) { h.completionSound = id == SoundOn; return; }
+    if (id == BadgeOn || id == BadgeOff) {
+        h.completionBadge = id == BadgeOn;
+        if (!h.completionBadge) clearCompletion();
+        return;
+    }
     if (id == End) {
         DestroyWindow(h.window);
         return;
@@ -381,6 +482,15 @@ HRESULT startView() {
 LRESULT CALLBACK proc(HWND w, UINT m, WPARAM wp, LPARAM lp) {
     if (h.taskbarCreated && m == h.taskbarCreated) {
         tray(true);
+        if (h.completions) refreshCompletion();
+        return 0;
+    }
+    if (h.taskbarButtonCreated && m == h.taskbarButtonCreated) {
+        h.taskbar.Reset();
+        if (SUCCEEDED(CoCreateInstance(CLSID_TaskbarList, nullptr, CLSCTX_INPROC_SERVER,
+                                       IID_PPV_ARGS(&h.taskbar))) && FAILED(h.taskbar->HrInit()))
+            h.taskbar.Reset();
+        if (h.completions) refreshCompletion();
         return 0;
     }
     switch (m) {
@@ -460,6 +570,7 @@ LRESULT CALLBACK proc(HWND w, UINT m, WPARAM wp, LPARAM lp) {
     }
     case WM_ACTIVATE:
         h.frame.active = LOWORD(wp) != WA_INACTIVE;
+        if (h.frame.active && !HIWORD(wp) && IsWindowVisible(w)) clearCompletion();
         InvalidateRect(w, nullptr, FALSE);
         frameState();
         break;
@@ -509,6 +620,7 @@ LRESULT CALLBACK proc(HWND w, UINT m, WPARAM wp, LPARAM lp) {
         SetWindowPos(w, nullptr, r->left, r->top, r->right - r->left, r->bottom - r->top,
                      SWP_NOZORDER | SWP_NOACTIVATE);
         fit();
+        if (h.completions) refreshCompletion();
         return 0;
     }
     case WM_SIZE:
@@ -527,7 +639,10 @@ LRESULT CALLBACK proc(HWND w, UINT m, WPARAM wp, LPARAM lp) {
         return 0;
     case WM_CLOSE:
         if (h.closeToTray && h.tray) {
+            if (h.taskbar && h.completions) h.taskbar->SetOverlayIcon(w, nullptr, nullptr);
+            h.taskbar.Reset();
             ShowWindow(w, SW_HIDE);
+            if (h.completions) refreshCompletion();
             if (h.ctl)
                 h.ctl->put_IsVisible(FALSE);
         } else
@@ -596,6 +711,9 @@ LRESULT CALLBACK proc(HWND w, UINT m, WPARAM wp, LPARAM lp) {
         KillTimer(w, startupTimer);
         KillTimer(w, trayTimer);
         tray(false);
+        h.taskbar.Reset();
+        if (h.completionIcon) DestroyIcon(h.completionIcon);
+        h.completionIcon = nullptr;
         if (h.saveDeferral)
             h.saveDeferral->Complete();
         h.saveDeferral.Reset();
@@ -621,7 +739,7 @@ extern "C" __declspec(dllexport) BOOL WINAPI InkAction(int id) {
 }
 extern "C" __declspec(dllexport) int WINAPI InkRun(PCWSTR origin, PCWSTR token, PCWSTR profile, PCWSTR exe,
                                                    PCWSTR args, PCWSTR icon, PCWSTR id, PCWSTR shortcut, PCWSTR displayResource, int newIcon,
-                                                   int closeToTray, Notify notify) {
+                                                   int closeToTray, int completionOptions, Notify notify) {
     if (FAILED(OleInitialize(nullptr)))
         return 1;
     h.spec = {exe, args, icon, id, shortcut, displayResource, newIcon != 0};
@@ -630,6 +748,10 @@ extern "C" __declspec(dllexport) int WINAPI InkRun(PCWSTR origin, PCWSTR token, 
     h.profile = profile;
     h.auth = L"Bearer " + std::wstring(token);
     h.closeToTray = closeToTray != 0;
+    h.completionSound = (completionOptions & 1) != 0;
+    h.completionBadge = (completionOptions & 2) != 0;
+    Gdiplus::GdiplusStartupInput graphics;
+    Gdiplus::GdiplusStartup(&h.graphics, &graphics, nullptr);
     SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     SetCurrentProcessExplicitAppUserModelID(id);
     HINSTANCE mod = GetModuleHandleW(nullptr);
@@ -669,6 +791,7 @@ extern "C" __declspec(dllexport) int WINAPI InkRun(PCWSTR origin, PCWSTR token, 
         SetWindowPos(w, nullptr, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
         target.store(w);
         h.taskbarCreated = RegisterWindowMessageW(L"TaskbarCreated");
+        h.taskbarButtonCreated = RegisterWindowMessageW(L"TaskbarButtonCreated");
         auto registered = registerShell(w, h.spec);
         status = (registered.shortcut ? 2 : 0) | (registered.tasks ? 4 : 0);
         tray(true);
@@ -691,6 +814,7 @@ extern "C" __declspec(dllexport) int WINAPI InkRun(PCWSTR origin, PCWSTR token, 
     if (h.ownedIcon) DestroyIcon(h.icon);
     status = 0;
     h.auth.clear();
+    if (h.graphics) Gdiplus::GdiplusShutdown(h.graphics);
     OleUninitialize();
     return h.result;
 }

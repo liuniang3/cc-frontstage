@@ -3,7 +3,10 @@
 #include <string>
 
 namespace ink {
-enum Action : int { Open = 1, New, Project, Search, Settings, Updates, Quit, End, ToTray, ToExit };
+enum Action : int {
+    Open = 1, New, Project, Search, Settings, Updates, Quit, End, ToTray, ToExit,
+    TaskCompleted, SoundOn, SoundOff, BadgeOn, BadgeOff,
+};
 enum Event : int { Window = 1, Ready, TryExit };
 struct ShellSpec {
     std::wstring exe, args, icon, id, shortcut, displayResource;

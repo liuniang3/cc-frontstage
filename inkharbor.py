@@ -478,6 +478,8 @@ def main():
                 native_notice("无法加载桌面组件。便携版请重新下载；源码版请先运行 scripts/build-desktop.ps1。", error=True)
                 return 1
         server.desktop = desktop
+        if desktop:
+            d.on_task_finished = desktop.task_finished
         info = {"desktop": bool(desktop), "pid": os.getpid(), "port": server.server_port, "key": server.token, "app": PRODUCT}
         temp = root / "instance.tmp"
         temp.write_text(json.dumps(info), "ascii")

@@ -170,12 +170,18 @@ def test_about_brand_art_is_decoded_and_disclaimer_visible(tmp_path):
             pg = browser.new_page(color_scheme="dark", locale="zh-CN")
             pg.goto(lab.origin + "/#key=" + lab.key)
             expect(pg).to_have_title("CC Frontstage · 本地 CLI 工作台")
+            expect(pg.locator('link[rel="icon"]')).to_have_attribute("href", "/mark.svg")
+            pg.wait_for_function("document.querySelector('img.mark[src=\"/mark.svg\"]')?.naturalWidth > 0")
+            mark = pg.request.get(lab.origin + "/mark.svg")
+            assert mark.ok and mark.headers["content-type"] == "image/svg+xml"
+            assert mark.body() == (ROOT / "web/mark.svg").read_bytes()
             pg.get_by_role("button", name="连接与设置", exact=True).click()
             pg.get_by_text("关于 CC Frontstage", exact=True).click()
             expect(pg.get_by_text("非官方第三方工具，与 Anthropic 无关联。", exact=False)).to_be_visible()
             pg.wait_for_function("document.querySelector('.appAbout img')?.naturalWidth === 768")
             image = pg.request.get(lab.origin + "/frontstage.png")
-            assert image.ok and image.headers['content-type'] == 'image/png' and image.body().startswith(b'\x89PNG\r\n\x1a\n')
+            assert image.ok and image.headers["content-type"] == "image/png"
+            assert image.body() == (ROOT / "web/frontstage.png").read_bytes()
             browser.close()
     finally:
         lab.close()

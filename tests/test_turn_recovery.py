@@ -26,6 +26,8 @@ def fake_turn(root, text, cid=None, store=None):
     desk = Desk.__new__(Desk)
     desk.lock = threading.RLock()
     desk.active = {}
+    desk.completed = []
+    desk.on_task_finished = lambda: desk.completed.append(True)
     desk.store = store or Store(root / 'history.sqlite3')
     cid = cid or desk.store.create()
     mid, sid, resumed = desk.store.begin(cid, text, [], 'default')
@@ -53,13 +55,15 @@ def wait_for(predicate, seconds=6):
 def test_result_does_not_kill_background_or_discard_followup(root, trigger):
     desk, job, sid, _ = fake_turn(root, trigger)
     try:
-        wait_for(lambda: job.phase == 'background')
+        wait_for(lambda: job.phase == 'background' and desk.completed)
+        assert len(desk.completed) == 1
         child = int((root / 'fixture-child.pid').read_text())
         assert not job.done.wait(2.2) and psutil.pid_exists(child)
         assert job.text == '已生成的正文' and job.meta['nativeResults'] == 1
         assert desk.store.chat(job.chat)['native'] == sid
         (root / 'release-fixture-child').touch()
         assert job.done.wait(7), job.snapshot()
+        assert len(desk.completed) == (1 if trigger == 'ERROR_LINGER' else 2)
         replies = [r for r in desk.store.detail(job.chat)['messages'] if r['role'] == 'assistant']
         assert any(e.get('preview') == 'Fixture child completed' for e in replies[0]['meta']['activity']['events'])
         assert job.meta['input'] == 123 and job.meta['output'] == 45
@@ -113,6 +117,7 @@ def test_stop_requires_init_and_persisted_user_record(root, trigger, binds):
     job.stop('user')
     assert job.done.wait(5) and job.state == 'stopped' and job.text == '已生成的正文'
     assert desk.store.chat(job.chat)['native'] == (sid if binds else None)
+    assert not desk.completed
     _, resumed, next_sid, args = fake_turn(root, 'CONTINUE', job.chat, desk.store)
     assert resumed.done.wait(5) and resumed.state == 'done'
     assert ('--resume' in args) == binds and (next_sid == sid) == binds

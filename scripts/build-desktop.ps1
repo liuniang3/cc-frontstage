@@ -30,6 +30,6 @@ Push-Location -LiteralPath $build
 try {
     & rc.exe /nologo /fo brand.res (Join-Path $root 'desktop/brand.rc')
     if ($LASTEXITCODE -ne 0) {throw 'Desktop resource build failed.'}
-    & cl.exe /nologo /std:c++20 /EHsc /O2 /MT /W3 /utf-8 /DUNICODE /D_UNICODE /DNOMINMAX /LD /I. (Join-Path $root 'desktop/host.cpp') (Join-Path $root 'desktop/shell.cpp') (Join-Path $root 'desktop/frame.cpp') /link /OUT:CCFrontstageNative.dll /INCREMENTAL:NO /Brepro /DYNAMICBASE /NXCOMPAT brand.res WebView2LoaderStatic.lib user32.lib shell32.lib ole32.lib oleaut32.lib propsys.lib shlwapi.lib comdlg32.lib urlmon.lib version.lib advapi32.lib dwmapi.lib gdi32.lib
+    & cl.exe /nologo /std:c++20 /EHsc /O2 /MT /W3 /utf-8 /DUNICODE /D_UNICODE /DNOMINMAX /LD /I. (Join-Path $root 'desktop/host.cpp') (Join-Path $root 'desktop/shell.cpp') (Join-Path $root 'desktop/frame.cpp') /link /OUT:CCFrontstageNative.dll /INCREMENTAL:NO /Brepro /DYNAMICBASE /NXCOMPAT brand.res WebView2LoaderStatic.lib user32.lib shell32.lib ole32.lib oleaut32.lib propsys.lib shlwapi.lib comdlg32.lib urlmon.lib version.lib advapi32.lib dwmapi.lib gdi32.lib gdiplus.lib winmm.lib
     if ($LASTEXITCODE -ne 0) {throw 'Native desktop build failed.'}
 } finally {Pop-Location}

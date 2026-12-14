@@ -100,6 +100,7 @@ class Turn:
         self.queue_group = None
         self.notice = False
         self.has_main_frame = False
+        self.notified = False
         self.text = {}
         self.anchor = None
         self.last = None
@@ -188,6 +189,7 @@ class TerminalJournal:
         self.context = None
         self.changed = set()
         self.last_busy = False
+        self.completed = 0
         self.seen = set()
         self._locate(existing=True)
 
@@ -448,6 +450,12 @@ class TerminalJournal:
         result = [*self.input_changes.values(), *(t.projection(self.sid, self.route, self.context)
                     for t in sorted(self.changed, key=lambda t:t.when))]
         result.sort(key=lambda row: row["when"] if isinstance(row, dict) else row[2])
+        self.completed = 0
+        for turn in self.changed:
+            if (not turn.notified and turn.state in ("done", "error") and turn.has_main_frame
+                    and not (interrupted and turn is self.turn)):
+                turn.notified = True
+                self.completed += 1
         self.input_changes.clear()
         self.changed.clear()
         return result

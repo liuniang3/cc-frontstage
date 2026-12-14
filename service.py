@@ -355,6 +355,9 @@ class Desk:
         self.clipboard_lock = threading.Lock()
         self.cmd, self.version = cli_info(self.workspace, self.efforts, self.features, self.permissions)
 
+    def on_task_finished(self):
+        """The desktop binds this hook; a headless instance has no OS alerts."""
+
     def index_changed(self):
         # This condition is separate: a Job may signal while holding its lock.
         with self.index_cond:
@@ -567,6 +570,9 @@ class Desk:
         if changes: self.codex.decorate(t.chat,changes)
         t.update_view(changes, status=status, sessionChanged=switched, inputReady=not switched and t.bracketed and status in INPUT_STATUS,
                       background=0 if switched else t.journal.background_count, done=closing)
+        if changes:
+            for _ in range(t.journal.completed):
+                self.on_task_finished()
 
     def _watch_terminal(self, t):
         while not t.monitor_end.wait(.2):
@@ -1039,7 +1045,7 @@ class Desk:
             capture = (lambda blocks: images.blocks(j.chat, blocks)) if images else None
             turn = SimpleNamespace(mid=mid, out=Transcript(j.access, capture), slash=slash, skill=skill,
                 state="running", note="", users=[], outputs=[], changed=True, started=False, selection=j.selection.copy(),
-                tracker=OutputTracker(folder, WIN), reply_meter=None)
+                tracker=OutputTracker(folder, WIN), reply_meter=None, notified=False)
             if last_init:
                 turn.out.feed(last_init)
             replies.append(turn)
@@ -1187,6 +1193,11 @@ class Desk:
             if not out.activity.tasks:
                 out.activity.finish()
             turn.changed = True
+
+        def notify_finished(turn):
+            if not turn.notified and not j.stop_reason and turn.slash != "context" and turn.state in ("done", "error"):
+                turn.notified = True
+                self.on_task_finished()
 
         def update_inputs(turn):
             if not turn.users or not turn.users[-1]:
@@ -1355,6 +1366,8 @@ class Desk:
                 phase = ("generating" if foreground.state == "running" else
                          "background" if j.background else "finishing")
                 dirty = not emit_frame(force=typ == "result" or subtype == "task_notification")
+                if typ == "result" and not child:
+                    notify_finished(foreground)
             eof_input()
             code = proc.wait()
             stderr_thread.join(.3)
@@ -1423,6 +1436,7 @@ class Desk:
                 try:
                     update_inputs(foreground)
                     emit_frame(force=True)
+                    notify_finished(foreground)
                 finally:
                     if self.active.get(j.chat) is j:
                         del self.active[j.chat]

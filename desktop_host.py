@@ -15,6 +15,8 @@ from engine import Problem
 from app_version import LEGACY_EXE
 
 ACTIONS = {"open": 1, "new": 2, "project": 3, "search": 4, "settings": 5, "updates": 6}
+# Native action IDs in desktop/shell.h: default, enable, disable.
+DESKTOP_PREFS = {"closeToTray": (True, 9, 10), "completionSound": (False, 12, 13), "completionBadge": (False, 14, 15)}
 
 
 def shell_icon(source, folders):
@@ -124,10 +126,7 @@ class Desktop:
         )
         self.lib = ctypes.WinDLL(str(bundle / "CCFrontstageNative.dll"))
         self.notify_type = ctypes.WINFUNCTYPE(ctypes.c_int, ctypes.c_int)
-        self.lib.InkRun.argtypes = [ctypes.c_wchar_p] * 9 + [ctypes.c_int,
-            ctypes.c_int,
-            self.notify_type,
-        ]
+        self.lib.InkRun.argtypes = [ctypes.c_wchar_p] * 9 + [ctypes.c_int] * 3 + [self.notify_type]
         self.lib.InkRun.restype = ctypes.c_int
         self.lib.InkStatus.argtypes = []
         self.lib.InkStatus.restype = ctypes.c_uint
@@ -160,32 +159,31 @@ class Desktop:
         if not self.post(ACTIONS[body["action"]]):
             raise Problem("桌面窗口暂时不可用。", 409)
 
+    def task_finished(self):
+        self.post(11)  # TaskCompleted; dispatches on the native window thread.
+
     def settings(self, body=None):
-        with self.desk.store.lock, self.desk.store.db as db:
-            if body is not None:
-                if (
-                    set(body) != {"closeToTray"}
-                    or type(body["closeToTray"]) is not bool
-                ):
-                    raise Problem("无效的关窗偏好。")
-                to_tray = body["closeToTray"]
-                db.execute(
-                    "insert or replace into prefs(key,val) values('desktop.closeToTray',?)",
-                    (str(int(to_tray)),),
-                )
-                self.post(9 if to_tray else 10)
-            else:
-                row = db.execute(
-                    "select val from prefs where key='desktop.closeToTray'"
-                ).fetchone()
-                to_tray = not row or row[0] != "0"
+        if body is not None and (not body or set(body) - DESKTOP_PREFS.keys() or
+                                 any(type(value) is not bool for value in body.values())):
+            raise Problem("无效的桌面偏好。")
+        with self.desk.store.lock:
+            db = self.desk.store.db
+            if body:
+                with db:
+                    db.executemany("insert or replace into prefs(key,val) values(?,?)",
+                                   (("desktop." + key, str(int(value))) for key, value in body.items()))
+                for key, value in body.items():
+                    self.post(DESKTOP_PREFS[key][1 if value else 2])
+            saved = dict(db.execute("select key,val from prefs where key like 'desktop.%'"))
         flags = self.lib.InkStatus()
         return {
-            "closeToTray": to_tray,
+            **{k: saved.get("desktop." + k, str(int(default))) == "1" for k, (default, _, _) in DESKTOP_PREFS.items()},
             "tray": bool(flags & 1),
             "shortcut": bool(flags & 2),
             "tasks": bool(flags & 4),
             "ready": bool(flags & 8),
+            "completionCount": flags >> 8,
+            "completionBadgeLocation": "taskbar" if flags & 16 else "tray" if flags & 32 else None,
         }
 
     def run(self, server, on_ready):
@@ -207,11 +205,13 @@ class Desktop:
                 threading.Thread(target=server.shutdown, daemon=True).start()
             return 1
 
+        prefs = self.settings()
         return self.lib.InkRun(
             f"http://127.0.0.1:{server.server_port}",
             server.token,
             str(self.desk.root / "WebView2"),
             *self.spec,
-            self.settings()["closeToTray"],
+            prefs["closeToTray"],
+            int(prefs["completionSound"]) | (int(prefs["completionBadge"]) << 1),
             event,
         )

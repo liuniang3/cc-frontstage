@@ -435,6 +435,7 @@ class Workspace:
             return
         rows = []
         usage = None
+        completed = False
         with self.changed:
             live = self.sessions.get(tid)
             if not live or live['gen'] != gen:
@@ -453,6 +454,7 @@ class Workspace:
                 rows.append(event('turn_started', live['turn']))
             elif m == 'turn/completed':
                 t = p['turn']
+                completed = t['id'] not in live['finished'] and t.get('status') in ('completed', 'failed')
                 live['finished'].add(t['id'])
                 if len(live['finished']) > 50:
                     live['finished'] = {t['id']}
@@ -496,6 +498,8 @@ class Workspace:
         if rows:
             self.db.record(tid, rows)
             self.cx.ready.set()
+        if completed:
+            self.cx.desk.on_task_finished()
         if usage is not None:
             self.db.update_thread(tid, usage=json.dumps(usage), tokens=usage['total'].get('totalTokens', 0))
 

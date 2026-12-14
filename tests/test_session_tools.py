@@ -632,6 +632,42 @@ def test_terminal_journal_partial_records_and_transport_stay_private(tmp_path, m
     assert "estimatedCostUsd" not in settled[-1] and "unreportedTerminal" not in settled[-1]
 
 
+def test_terminal_completion_notified_once_without_historical_or_interrupted_turns(tmp_path, monkeypatch):
+    from terminal_journal import TerminalJournal
+
+    sid = str(uuid.uuid4())
+    path = tmp_path / f"{sid}.jsonl"
+    monkeypatch.setattr("terminal_journal.transcript_paths", lambda folder, native: [path])
+
+    def append(kind, content="", **extra):
+        row = {"type": kind, "uuid": str(uuid.uuid4()), "sessionId": sid, "message": {"content": content}, **extra}
+        with path.open("a", encoding="utf-8") as f:
+            f.write(json.dumps(row) + "\n")
+
+    append("user", "Imported history")
+    append("assistant", "Old answer")
+    append("system", subtype="turn_duration", durationMs=15)
+    journal = TerminalJournal(tmp_path, sid, "fixture")
+    assert not journal.poll("idle") and journal.completed == 0
+
+    append("user", "New prompt")
+    append("assistant", "Live answer")
+    journal.poll("busy")
+    assert journal.completed == 0
+    append("system", subtype="turn_duration", durationMs=15)
+    journal.poll("idle")
+    assert journal.completed == 1
+    append("system", subtype="turn_duration", durationMs=15)
+    journal.poll("idle")
+    assert journal.completed == 0
+
+    append("user", "Cancelled prompt")
+    append("assistant", "Partial answer")
+    append("user", "[Request interrupted by user]")
+    journal.poll("idle", interrupted=True)
+    assert journal.completed == 0
+
+
 def test_terminal_stop_resume_and_native_clear(lab):
     import threading
 

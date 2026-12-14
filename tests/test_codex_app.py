@@ -279,7 +279,9 @@ def test_official_api_turns_question_and_command_permissions(tmp_path, monkeypat
 
 def test_crash_restore_takeover_and_single_writer(tmp_path, monkeypatch):
     with codex_fixture(tmp_path,monkeypatch) as fx:
-        d = SimpleNamespace(store=Store(tmp_path/'workbench.db'),root=tmp_path,workspace=fx.project,index_changed=lambda:None)
+        completion = []
+        d = SimpleNamespace(store=Store(tmp_path/'workbench.db'),root=tmp_path,workspace=fx.project,index_changed=lambda:None,
+                            on_task_finished=lambda:completion.append(True))
         cx = Collaboration(d,home=fx.home)
         cid = d.store.create(); cx.db.enable(cid, True)
         other = AppServer(fx.home, fx.project, lambda *_:None, lambda *_:None)
@@ -296,9 +298,11 @@ def test_crash_restore_takeover_and_single_writer(tmp_path, monkeypatch):
             done = cx.tool(cid,'codex_create',create)
             tid = done['thread'];assert done['id']==r['id'] and done['state']=='done', done
             assert not cx.work.app.problem
-            cx.work.send(tid,'首次合成消息')
-            wait_for(lambda:cx.db.thread(tid)['state']=='completed',20)
+            run = cx.work.send(tid,'首次合成消息')
+            wait_for(lambda:cx.db.thread(tid)['state']=='completed' and completion,20)
             gen = cx.work.app.generation
+            cx.work.message(gen, {'method':'turn/completed','params':{'threadId':tid,'turn':{'id':run['turn'],'status':'completed'}}})
+            assert completion == [True]
             assert cx.work.app.call(gen,'thread/read',{'threadId':tid})['thread']['originator']=='cc_frontstage'
             before = len(fx.server.calls)
             cx.work.app.process.kill()
@@ -328,6 +332,7 @@ def test_crash_restore_takeover_and_single_writer(tmp_path, monkeypatch):
             assert [e['text'] for e in page['events'] if e['kind']=='user_message']==['首次合成消息','模拟桌面续写']
             assert cx.db.thread(tid)['owner']=='workbench'
             assert cx.work.loaded(tid)
+            assert completion == [True]  # Recovery and desktop history are not new completions.
         finally:
             other.close()
             cx.shutdown()

@@ -1466,6 +1466,12 @@ function App() {
   }
   function forkAt(chat, mid = null) { if (!busy.current) { setTask({ ...chat, mid }); M("fork"); } }
   function locate(mid) { if (mid) { setJump({ mid, epoch: Date.now() }); setView("chat"); } else setJump(null); }
+  async function saveDesktopPreference(key, checked) {
+    setDesktopSaving(true);
+    try { setDesktopPrefs(await api("desktop/preferences", "PATCH", { [key]: checked })); }
+    catch (err) { notify(err.message); }
+    finally { setDesktopSaving(false); }
+  }
   async function toggleRead(chat, unread) { try { await markRead(chat.id, unread); } catch(e) { notify(e.message); } }
   const chatActions = {
     pin: (chat, pinned) => changeSidebar("chats", chat.id, { pinned }),
@@ -1963,16 +1969,23 @@ function App() {
               ))}
             </select>
           </label>
-          {health?.desktop && <section className="desktopSettings" aria-label="桌面窗口">
-            <label className="checkrow"><span><b>关闭窗口时驻留通知区</b><small>最小化保留任务栏按钮；关窗驻留不会中断生成。</small></span>
-              <input type="checkbox" aria-label="关闭窗口时驻留通知区" checked={desktopPrefs?.closeToTray ?? true} disabled={!desktopPrefs || desktopSaving} onChange={async e => {
-                setDesktopSaving(true);
-                try { setDesktopPrefs(await api("desktop/preferences", "PATCH", {closeToTray:e.target.checked})); }
-                catch (err) { notify(err.message); } finally { setDesktopSaving(false); }
-              }}/></label>
-            <small>{desktopPrefs && !desktopPrefs.tray ? "通知区图标不可用，关闭窗口将改为询问退出。" : "单击通知区 CC Frontstage 图标恢复；右键可新建、搜索、设置或退出。"}</small>
-            <small>{desktopPrefs && !desktopPrefs.tasks ? "系统未启用任务栏快捷任务，仍可使用通知区菜单。" : "右键任务栏中的 CC Frontstage 图标可固定应用或使用快捷任务。"}</small>
-          </section>}
+          {health?.desktop && <>
+            <section className="desktopSettings" aria-label="桌面窗口">
+              <label className="checkrow"><span><b>关闭窗口时驻留通知区</b><small>最小化保留任务栏按钮；关窗驻留不会中断生成。</small></span>
+                <input type="checkbox" aria-label="关闭窗口时驻留通知区" checked={desktopPrefs?.closeToTray ?? true} disabled={!desktopPrefs || desktopSaving}
+                  onChange={e => saveDesktopPreference("closeToTray", e.target.checked)}/></label>
+              <small>{desktopPrefs && !desktopPrefs.tray ? "通知区图标不可用，关闭窗口将改为询问退出。" : "单击通知区 CC Frontstage 图标恢复；右键可新建、搜索、设置或退出。"}</small>
+              <small>{desktopPrefs && !desktopPrefs.tasks ? "系统未启用任务栏快捷任务，仍可使用通知区菜单。" : "右键任务栏中的 CC Frontstage 图标可固定应用或使用快捷任务。"}</small>
+            </section>
+            <section className="desktopSettings" aria-label="任务结束通知">
+              <label className="checkrow"><span><b>任务结束提示音</b><small>任务完成或失败时播放 Windows 系统提示音。</small></span>
+                <input type="checkbox" aria-label="任务结束提示音" checked={desktopPrefs?.completionSound ?? false} disabled={!desktopPrefs || desktopSaving}
+                  onChange={e => saveDesktopPreference("completionSound", e.target.checked)}/></label>
+              <label className="checkrow"><span><b>任务栏数字角标</b><small>离开窗口时累加；回到窗口自动清零。驻留通知区时显示在托盘图标上。</small></span>
+                <input type="checkbox" aria-label="任务栏数字角标" checked={desktopPrefs?.completionBadge ?? false} disabled={!desktopPrefs || desktopSaving}
+                  onChange={e => saveDesktopPreference("completionBadge", e.target.checked)}/></label>
+            </section>
+          </>}
           <section ref={updateSection} className="updateBox" aria-label="软件更新">
             <div className="updateRow"><div><b>软件更新</b><small>当前 v{health?.appVersion || "…"} · Windows 稳定版</small></div><button className="quiet" disabled={!!updateBusy} onClick={checkRelease}><RefreshCw size={14} className={updateBusy === "check" ? "spin" : ""}/>{updateBusy === "check" ? "正在检查" : "检查更新"}</button></div>
             <p>从公开的 GitHub 发布下载并验证签名，不需要 GitHub 登录、GitHub CLI 或模型 Key。网络不通时可手动下载便携包。</p>

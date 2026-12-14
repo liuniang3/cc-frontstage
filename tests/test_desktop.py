@@ -625,3 +625,66 @@ def test_taskbar_shell_repairs_only_icon_and_is_idempotent(desktop):
     stamp = {p:(p.read_bytes(),p.stat().st_mtime_ns) for p in [*mine, wanted]}
     lab.halt(); lab.start(); ready()
     assert {p:(p.read_bytes(),p.stat().st_mtime_ns) for p in stamp} == stamp
+
+
+def test_completion_options_and_native_badge(desktop):
+    import win32con as c
+    import win32gui as g
+    from pywinauto import Desktop as UI
+
+    lab = desktop
+    w = lab.window()
+    app = UI(backend="uia").window(handle=w)
+    prefs = lambda: lab.api("desktop/preferences")
+    state = until(lambda: (state if (state := prefs())["ready"] else None))
+    assert not state["completionBadge"] and not state["completionSound"] and state["completionCount"] == 0
+
+    def minimize():
+        g.PostMessage(w, c.WM_SYSCOMMAND, c.SC_MINIMIZE, 0)
+        until(lambda: g.IsIconic(w))
+
+    def complete():
+        cid = lab.api("chats", "POST", {})["id"]
+        run = lab.turn(cid, "Completion notification QA")
+        assert lab.finish(run)[0]["state"] == "done"
+
+    def badged(count, location):
+        state = prefs()
+        return state["completionCount"] == count and state["completionBadgeLocation"] == location
+
+    minimize()
+    complete()
+    assert badged(0, None)
+    assert lab.second("settings") == 0
+    badge = control(app, "CheckBox", "任务栏数字角标")
+    sound = control(app, "CheckBox", "任务结束提示音")
+    assert not badge.get_toggle_state() and not sound.get_toggle_state()
+    badge.toggle()
+    until(lambda: prefs()["completionBadge"])
+    assert not prefs()["completionSound"]
+    control(app, "Button", "关闭弹窗").invoke()
+
+    minimize()
+    complete()
+    until(lambda: badged(1, "taskbar"))
+    complete()
+    until(lambda: badged(2, "taskbar"))
+    assert g.IsIconic(w)  # A completion never restores/activates the window.
+    assert lab.second("open") == 0
+    until(lambda: g.IsWindowVisible(w) and not g.IsIconic(w))
+    UI(backend="win32").window(handle=w).set_focus()
+    until(lambda: g.GetForegroundWindow() == w and badged(0, None))
+    complete()
+    assert badged(0, None)
+
+    g.PostMessage(w, c.WM_CLOSE, 0, 0)
+    until(lambda: not g.IsWindowVisible(w))
+    complete()
+    until(lambda: badged(1, "tray"))
+    assert not g.IsWindowVisible(w)
+    lab.api("desktop/preferences", "PATCH", {"completionBadge": False, "completionSound": True})
+    until(lambda: badged(0, None))
+    lab.halt()
+    lab.start()
+    state = until(lambda: (state if (state := prefs())["ready"] else None))
+    assert state["completionSound"] and not state["completionBadge"] and state["completionCount"] == 0
