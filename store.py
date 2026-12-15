@@ -117,6 +117,11 @@ class Store:
                 "UPDATE messages SET state='stopped',note='工作台上次退出，未自动重发本轮。' WHERE state='running'"
             )
 
+    def close(self):
+        # A final HTTP poll may still be executing sqlite3 on this connection.
+        with self.lock:
+            self.db.close()
+
     def rows(self):
         with self.lock:
             return [

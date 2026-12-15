@@ -44,6 +44,7 @@ def test_assistant_markdown_math_and_raw_history(lab, tmp_path):
         r"行内代码：`$code$ \(x\) \[y\]`",
         "```text\n" + r"$$literal$$ \(x\) \[y\]" + "\n```",
         f"[定位这里]({ref})；[普通链接](https://example.invalid/safe)。",
+        "[离线文档](<file:///D:/资料/测试 文件.pdf>) [本地脚本](<C:\\项目\\工具.ps1>)",
         "![不会加载](https://example.invalid/image.png) [不安全](javascript:blocked)",
         '<img src="https://example.invalid/raw.png" onerror="window.rawExecuted=true">',
         r"$\href{https://example.invalid/tex}{拒绝链接}$ 和 $\includegraphics{https://example.invalid/tex.png}$。",
@@ -95,6 +96,14 @@ def test_assistant_markdown_math_and_raw_history(lab, tmp_path):
         expect(body.locator('img[src$="/raw.png"], img[src$="/tex.png"], script, [onerror]')).to_have_count(0)
         expect(body.get_by_role("link")).to_have_count(1)
         expect(body.get_by_role("link")).to_have_attribute("href", "https://example.invalid/safe")
+        for label, path in [("离线文档", "D:/资料/测试 文件.pdf"), ("本地脚本", r"C:\项目\工具.ps1")]:
+            item = body.locator(".pathLabel").filter(has_text=label)
+            expect(item.locator(".pathText")).to_have_text(path)
+            expect(item.locator(".pathText")).to_have_css("user-select", "text")
+            expect(item.locator("a, .dshOutputLink, [aria-haspopup]")).to_have_count(0)
+            btn(item, "复制路径：" + path).click()
+            expect(btn(item, "复制路径：" + path)).to_have_attribute("title", "已复制")
+            assert pg.evaluate("navigator.clipboard.readText()") == path
         expect(part(pg, invalid).locator(".katex-error")).to_contain_text(r"\frac{1")
         expect(part(pg, invalid)).to_contain_text("不影响后文")
         expect(part(pg, stopped).get_by_role("heading", name="后续标题仍保留")).to_be_visible()

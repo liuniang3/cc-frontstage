@@ -794,7 +794,7 @@ function App() {
           if (ctl.signal.aborted) break;
           const changed = rev !== r.rev;
           rev = r.rev;
-          if (changed) setTerminalView({ lease: terminalLease, status: r.status, sessionChanged: r.sessionChanged, background: r.background, inputReady: r.inputReady });
+          if (changed) setTerminalView({ lease: terminalLease, status: r.status, sessionChanged: r.sessionChanged, background: r.background, inputReady: r.inputReady, pendingOptions: r.pendingOptions });
           if (r.messages.length) {
             D(old => {
               if (old?.id !== cid || old.terminalLease !== terminalLease) return old;
@@ -1787,7 +1787,8 @@ function App() {
                 sendName={terminalBusy ? "发送到原生终端" : printWorking ? "发送" : indentedSkill ? "执行 Skill" : slash.intent?.entry ? "执行命令" : "发送"}
                 sendLabel={terminalBusy ? "发送至终端" : printWorking ? "发送" : indentedSkill ? "执行 Skill" : slash.intent?.entry ? "执行" : "发送"} />
             </div>
-            {(active || terminalBusy) && optionNotes[cid]?.text && <div className="composerOptionNote" role="status">{optionNotes[cid].text}</div>}
+            {nativeTerminal?.pendingOptions ? <div className="composerOptionNote" role="status">设置已排队，请先处理原生终端里的提示。</div> :
+              (active || terminalBusy) && optionNotes[cid]?.text && <div className="composerOptionNote" role="status">{optionNotes[cid].text}</div>}
             {background.length > 0 && <details className="backgroundStatus">
               <summary>后台任务 {background.length} 项运行中</summary>
               {background.map(t => <div key={t.id}><span>{t.label}</span><button type="button" className="quiet" onClick={() => stopTask(t.id)} aria-label={`停止后台任务：${t.label}`}>停止此任务</button></div>)}

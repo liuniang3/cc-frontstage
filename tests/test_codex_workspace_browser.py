@@ -318,7 +318,12 @@ def test_codex_markdown_math_images_scoped_links_and_overflow(tmp_path, monkeypa
             expect(md.get_by_role('link')).to_have_attribute('target','_blank')
             expect(md.get_by_role('link')).to_have_attribute('href','https://example.invalid/docs')
             expect(btn(md,'本机对话')).to_be_visible()
-            expect(md.get_by_text('[链接不可用：未登记]')).to_be_visible()
+            path = 'C:/elsewhere/not-registered.exe'
+            expect(md.locator('.pathLabel').filter(has_text='未登记')).to_contain_text(path)
+            btn(md, '复制路径：' + path).click()
+            expect(btn(md, '复制路径：' + path)).to_have_attribute('title', '已复制')
+            assert pg.evaluate('navigator.clipboard.readText()') == path
+            expect(md.locator('.pathLabel .dshOutputLink, .pathLabel a')).to_have_count(0)
             expect(md.locator('a[href=""]')).to_have_count(0)
             with pg.expect_response(route):
                 btn(md,'已登记').click()
@@ -329,7 +334,10 @@ def test_codex_markdown_math_images_scoped_links_and_overflow(tmp_path, monkeypa
             thumb = btn(md,'预览图片：样图一')
             thumb.scroll_into_view_if_needed()
             expect(thumb.locator('img')).to_be_visible()
-            expect(md.get_by_text('[图片：无效]')).to_be_visible()
+            expect(md.locator('.pathLabel').filter(has_text='无效')).to_contain_text('../missing.png')
+            btn(md, '复制路径：../missing.png').click()
+            expect(btn(md, '复制路径：../missing.png')).to_have_attribute('title', '已复制')
+            assert pg.evaluate('navigator.clipboard.readText()') == '../missing.png'
             thumb.click(); dialog = pg.get_by_role('dialog', name='大图预览')
             expect(dialog.get_by_role('img',name='样图一')).to_be_visible()
             pg.keyboard.press('ArrowRight')

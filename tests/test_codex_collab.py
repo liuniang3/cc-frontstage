@@ -336,6 +336,7 @@ def test_three_channels_share_written_receipts_and_busy_terminal_waits(tmp_path)
     term.native = sid
     term.released = term.finished = False
     term.bracketed = True
+    term.options, term.option_sent = [], None
     term.lock = threading.RLock()
     term.writer_pid = 123
     term.view = {"status": "busy"}

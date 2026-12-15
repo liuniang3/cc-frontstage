@@ -474,7 +474,7 @@ def main():
             try:
                 desktop = Desktop(d, default_data_root().resolve(), args.action)
             except OSError:
-                d.shutdown(); server.server_close(); d.store.db.close()
+                d.shutdown(); server.server_close(); d.store.close()
                 native_notice("无法加载桌面组件。便携版请重新下载；源码版请先运行 scripts/build-desktop.ps1。", error=True)
                 return 1
         server.desktop = desktop
@@ -524,7 +524,7 @@ def main():
         finally:
             d.shutdown()
             server.server_close()
-            d.store.db.close()
+            d.store.close()
     finally:
         marker.unlink(missing_ok=True)
         if lock is not with_profile_lock:

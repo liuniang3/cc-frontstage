@@ -151,6 +151,10 @@ class Console:
         self.id = uid()
         self.mode = mode
         self.lock = threading.RLock()
+        self.options = deque()
+        self.option_sent = None
+        self.prompt_empty = True
+        self.option_changed = threading.Condition(self.lock)
         self.stop_lock = threading.Lock()
         self.finish_lock = threading.Lock()
         self.view_cond = threading.Condition()
@@ -197,7 +201,9 @@ class Console:
                         protocol = self.control_tail + data
                         for match in re.finditer(r"\x1b\[\?2004([hl])", protocol):
                             self.bracketed = match[1] == "h"
-                        self.control_tail = protocol[-7:]
+                        if self.option_sent or self.options:
+                            self._observe_option(protocol)
+                        self.control_tail = protocol[-15:]
                         data = data[-131072:]
                         self.rev += 1
                         self.buffer.append((self.rev, data))
@@ -279,6 +285,61 @@ class Console:
             return {**self.view, "rev": self.view_rev,
                     "messages": [msg for v, msg in self.view_rows.values() if v > after]}
 
+    def queue_option(self, command):
+        with self.lock:
+            if self.finished:
+                raise Problem("终端已退出。", 409)
+            self.options.append(command)
+            self.advance_options()
+
+    def _observe_option(self, data):
+        # ConPTY puts the caret after the two-column prompt when Claude clears
+        # its editor. Ignore spinner redraws until we've seen the command echo.
+        if self.option_sent and self.option_sent[0]:
+            name, idle_at = self.option_sent
+            _, echo, data = data.partition(name)
+            if not echo:
+                return
+            self.option_sent = ("", idle_at)
+        positions = re.findall(r"\x1b\[\d+;(\d+)H", data)
+        if positions:
+            self.prompt_empty = positions[-1] == "3"
+
+    def advance_options(self):
+        """One native settings command at a time; never drive a TUI choice."""
+        with self.lock:
+            if self.finished or not (self.options or self.option_sent):
+                return False
+            reg = registration(self.writer_pid)
+            if reg and reg["native"] != self.native:
+                self.options.clear()
+                self.option_sent = None
+                self.option_changed.notify_all()
+                return False
+            if not self.prompt_empty or not self.bracketed or not reg or reg["status"] not in INPUT_STATUS:
+                return bool(self.options)
+            if self.option_sent:
+                # Idle /model may first repaint an empty line, then open a
+                # confirmation. Wait for a fresh idle registration in this case.
+                _, idle_at = self.option_sent
+                if idle_at is not None and (reg["status"] != "idle" or reg["statusAt"] == idle_at):
+                    return bool(self.options)
+                self.option_sent = None
+                self.option_changed.notify_all()
+            if self.options:
+                command = self.options.popleft()
+                self._paste(command, reg)
+                idle_model = reg["status"] == "idle" and command.startswith("/model ")
+                self.option_sent = (command.split()[0], reg["statusAt"] if idle_model else None)
+                self.prompt_empty = False
+            return bool(self.options)
+
+    def _paste(self, text, reg):
+        self.pty.write("\x1b[200~" + text + "\x1b[201~\r")
+        self.submitted_at = time.monotonic()
+        self.submitted_status = reg["statusAt"]
+        self.interrupted = False
+
     def submit(self, text, *, idle_only=False):
         if not isinstance(text, str) or not text.strip():
             raise Problem("请先输入消息。")
@@ -289,6 +350,9 @@ class Console:
         if re.search(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f]", text):
             raise Problem("这段文字包含终端控制键。")
         with self.lock:
+            if self.option_sent or self.options:
+                if not self.option_changed.wait_for(lambda: not self.options and not self.option_sent, 1):
+                    raise Problem("请先处理右侧终端的提示。", 409)
             r = registration(self.writer_pid)
             if self.finished or not r or r["native"] != self.native:
                 raise Problem("终端已退出或切换会话。", 409)
@@ -299,10 +363,7 @@ class Console:
                 raise Problem("请先处理右侧终端的提示。" if r["status"] != "starting" else "终端正在启动。", 409)
             # Bracketed paste preserves the entered Unicode and newlines. A
             # terminal Enter submits it; no command, prefix or prompt is added.
-            self.pty.write("\x1b[200~" + text + "\x1b[201~\r")
-            self.submitted_at = time.monotonic()
-            self.submitted_status = r["statusAt"]
-            self.interrupted = False
+            self._paste(text, r)
 
     def interrupt(self):
         with self.lock:

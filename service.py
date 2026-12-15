@@ -366,10 +366,12 @@ class Desk:
 
     def run_index(self, after=-1):
         with self.index_cond:
-            if after == self.index_rev:
-                self.index_cond.wait_for(lambda: after != self.index_rev, 12)
+            self.index_cond.wait_for(lambda: self.closing or after != self.index_rev, 12)
             rev = self.index_rev
         with self.lock:
+            # Stopping the last job wakes long polls during database teardown.
+            if self.closing:
+                return {"rev": rev, "codexPending": {}, "codexFocus": {}, "runs": [], "terminalChats": []}
             return {"rev": rev, "codexPending":self.codex.pending_counts(), "codexFocus":{r["chat"]:r["focus"] for r in self.codex.db.get("select chat,focus from cx_chats where enabled and focus>0")}, "runs": [j.index() for j in self.active.values()],
                     "terminalChats": [t.chat for t in self.terminals.values() if not t.released]}
 
@@ -557,6 +559,7 @@ class Desk:
             return {"lease": term.id, "mode": mode}
 
     def _terminal_tick(self, t, closing=False):
+        pending = not closing and t.advance_options()
         reg = registration(t.writer_pid)
         switched = bool(reg and reg["native"] != t.native)
         status = reg["status"] if reg and not switched else "idle" if switched else "starting"
@@ -568,7 +571,7 @@ class Desk:
         turns = t.journal.poll(status, closing=closing or switched, interrupted=t.interrupted)
         changes = self.store.save_terminal(t.chat, t.native, t.route, turns) if turns else ()
         if changes: self.codex.decorate(t.chat,changes)
-        t.update_view(changes, status=status, sessionChanged=switched, inputReady=not switched and t.bracketed and status in INPUT_STATUS,
+        t.update_view(changes, status=status, sessionChanged=switched, pendingOptions=pending, inputReady=not switched and t.bracketed and status in INPUT_STATUS,
                       background=0 if switched else t.journal.background_count, done=closing)
         if changes:
             for _ in range(t.journal.completed):
@@ -854,7 +857,7 @@ class Desk:
             return {"applied": "reconnect", **saved}
         command = "/plan" if key == "access" else f"/{key} {value}"
         try:
-            owner.submit(command)
+            owner.queue_option(command)
         except Problem:
             if key == "access":
                 return {"applied": "reconnect", **saved}
@@ -1006,11 +1009,12 @@ class Desk:
             self.terminals.pop(cid, None)
 
     def shutdown(self):
-        self.codex.shutdown()
         with self.lock:
             self.closing = True
+            self.index_changed()
             jobs = list(self.active.values())
             terms = [t for t in self.terminals.values() if not t.released]
+        self.codex.shutdown()
         for j in jobs:
             j.stop("exit")
         for t in terms:

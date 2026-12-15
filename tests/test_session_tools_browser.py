@@ -27,7 +27,7 @@ def test_meter_sidebar_quota_and_terminal_panel(lab):
         pg, errors = window(br, lab)
         btn(pg, "计量验收").click()
         meter = pg.get_by_label("会话用量")
-        assert meter.locator(".contextBadge svg circle").count() >= 1
+        expect(meter.locator(".contextBadge svg circle").first).to_be_visible()
         expect(meter).to_contain_text(f"API ${cost:g}")
         expect(meter).to_contain_text("缓存命中 0%")
         btn(meter, "用量明细").click()
@@ -675,8 +675,12 @@ def test_reply_and_native_read_image_previews_use_same_viewer(lab):
         expect(pg.get_by_role("dialog", name="大图预览").get_by_role("img", name="远程图片")).to_be_visible()
         assert len(pg.context.pages) == 1
         pg.keyboard.press("Escape")
-        btn(images, "预览图片：越界相对路径").scroll_into_view_if_needed()
-        expect(btn(images, "预览图片：越界相对路径")).to_contain_text("图片不可用")
+        btn(images, "预览图片：绝对项目外").scroll_into_view_if_needed()
+        missing = images.locator(".pathLabel").filter(has_text="越界相对路径")
+        expect(missing).to_contain_text("../external.png")
+        btn(missing, "复制路径：../external.png").click()
+        expect(btn(missing, "复制路径：../external.png")).to_have_attribute("title", "已复制")
+        assert pg.evaluate("navigator.clipboard.readText()") == "../external.png"
         btn(images, "预览图片：生成图 像.png").click()
         viewer = pg.get_by_role("dialog", name="大图预览")
         expect(viewer).to_contain_text("生成图 像.png")
@@ -918,6 +922,10 @@ def test_terminal_native_queue_keeps_two_user_messages_and_one_group_reply(lab):
             replies = pg.locator("article.fromClaude")
             box.fill("LIVE_METER_QA PINE-27"); send.click()
             expect(btn(pg, "停止")).to_be_visible(timeout=14000)
+            # The Stop button can appear before the CLI has consumed the first paste.
+            # Exercise the native *working* queue, not a second write to an unready editor.
+            from test_turn_recovery import wait_for
+            wait_for(lambda: any(c["tools"] and "LIVE_METER_QA" in c["prompt"] for c in lab.mock.calls), 12)
             for i, text in enumerate(("RECALL_MARKER 补充甲", "同一组的补充乙")):
                 box.fill(text); send.click()
                 expect(users).to_have_count(i + 2, timeout=12000)

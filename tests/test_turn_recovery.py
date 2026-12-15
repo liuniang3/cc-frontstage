@@ -249,6 +249,21 @@ def test_parallel_jobs_keep_session_writer_exclusive(lab):
     assert lab.api(f"chats/{a}/identity")["id"] != lab.api(f"chats/{b}/identity")["id"]
 
 
+def test_shutdown_wakes_pending_index_before_database_close(root):
+    from concurrent.futures import ThreadPoolExecutor
+
+    desk = Desk(root)
+    rev = desk.run_index()["rev"]
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        pending = [pool.submit(desk.run_index, rev) for _ in range(4)]
+        desk.shutdown()
+        desk.store.close()
+        for result in pending:
+            assert not result.result(timeout=2)["runs"]
+        # A late request must not access an already closed SQLite statement cache.
+        assert desk.run_index(desk.index_rev)["codexPending"] == {}
+
+
 def test_confirmed_exit_stops_every_owned_run_and_commits_reply(lab):
     from test_dsh_sessions import new
 
