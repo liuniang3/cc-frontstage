@@ -632,6 +632,47 @@ def test_terminal_journal_partial_records_and_transport_stay_private(tmp_path, m
     assert "estimatedCostUsd" not in settled[-1] and "unreportedTerminal" not in settled[-1]
 
 
+def test_terminal_cost_retains_late_child_when_new_turn_has_started(tmp_path, monkeypatch):
+    from terminal_journal import TerminalJournal
+
+    sid = str(uuid.uuid4())
+    main = tmp_path / f"{sid}.jsonl"
+    agent_dir = main.with_suffix("") / "subagents"
+    agent_dir.mkdir(parents=True)
+    child = agent_dir / "agent-first.jsonl"
+    monkeypatch.setattr("terminal_journal.transcript_paths", lambda *_: [main] if main.exists() else [])
+
+    def put(path, kind, second, **fields):
+        with path.open("a", encoding="utf8") as f:
+            f.write(json.dumps({"type": kind, "sessionId": sid, "uuid": str(uuid.uuid4()),
+                "timestamp": f"2026-12-17T09:00:{second:02d}Z", **fields}) + "\n")
+
+    def reply(path, mid, second, model="claude-sonnet-5-5", search=0):
+        put(path, "assistant", second, message={"id": mid, "model": model, "content": "fixture",
+            "usage": {"input_tokens": 10_000, "output_tokens": 100, "server_tool_use": {"web_search_requests": search}}})
+
+    journal = TerminalJournal(tmp_path, sid, "test")
+    put(main, "user", 1, message={"content": "first"})
+    reply(main, "first", 2)
+    put(main, "user", 3, message={"content": [{"type": "tool_result", "tool_use_id": "agent-tool"}]},
+        toolUseResult={"agentId": "first", "isAsync": True})
+    (first,) = journal.poll("busy")
+    assert first[-1]["costLedger"]["pending"] == .021
+    put(main, "user", 4, message={"content": "second"})
+    reply(main, "second", 5)
+    reply(child, "late", 6, "claude-haiku-5-5", search=1)
+    reply(child, "late", 7, "claude-haiku-5-5", search=1)
+    late, second = journal.poll("busy")
+    assert late[1] == "first" and late[-1]["costLedger"]["pending"] == .03205
+    assert second[1] == "second" and second[-1]["costLedger"]["pending"] == .021
+    put(main, "cost-state", 8, totalCostUSD=.8)
+    late, second = journal.poll("idle", closing=True)
+    assert late[-1]["costLedger"]["allocatedEstimate"] == .03205
+    assert second[-1]["costLedger"]["checkpoint"]["total"] == .8
+    assert second[-1]["costLedger"]["unassigned"] == .74695
+    assert second[-1]["costLedger"]["pending"] is None
+
+
 def test_terminal_completion_notified_once_without_historical_or_interrupted_turns(tmp_path, monkeypatch):
     from terminal_journal import TerminalJournal
 

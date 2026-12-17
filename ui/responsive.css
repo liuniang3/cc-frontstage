@@ -135,10 +135,9 @@ body :is(.stream,.dshHistory,.dshDetails,.dshTrajectory,.dshDialogShell .modalCa
 /* Transcript does not borrow the scrollbar gutter or turn-nav hit strip. */
 .dshShell .stream { padding-inline: clamp(12px, 5%, 45px); scrollbar-gutter: stable both-edges; }
 .dshTurnSlot { position: absolute; inset: 0; width: 100%; height: 100%; padding: 0; container-type: size; }
-.dshTurnSlot .dshTurnRail { display: block; top: 50%; left: 4px; width: 30px; max-height: min(calc(100% - 24px), 420px); }
+.dshTurnSlot .dshTurnRail { display: block; top: 50%; left: 4px; width: 30px; }
 
-@container ink-chat (min-width: 505px) { .dshShell .stream { padding-inline-start: max(31px, 5%); } }
-@container ink-chat (max-width: 504px) { .dshTurnSlot .dshTurnRail { display: none; } }
+.dshShell .stream { padding-inline-start: max(34px, 5%); }
 .dshShell .msgAuthor { flex-wrap: wrap; min-width: 0; column-gap: 6px; row-gap: 2px; }
 .dshShell .msgAuthor :is(time,b,.microlabel) { max-width: 100%; overflow-wrap: anywhere; }
 .dshShell :is(.dshSessionNotice, .refNav, .refNav > span, .draftRef) { flex-wrap: wrap; }

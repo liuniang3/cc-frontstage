@@ -60,6 +60,10 @@ def totals(models, cost, unknown=False):
             vals = [number(v.get(f)) for v in models.values()]
             if all(n is not None for n in vals):
                 out[k] = sum(vals)
+        # Some native checkpoints expose the ledger only as per-model dollars.
+        model_costs = [number(v.get("costUSD"), money=True) for v in models.values()]
+        if cost is None and all(v is not None for v in model_costs):
+            cost = round(sum(model_costs), 9)
     if not unknown and number(cost, money=True) is not None:
         out["costUsd"] = cost
     return out
@@ -83,6 +87,77 @@ class ReplyLedger:
         delta = cost_delta(total, self.baseline)
         self.baseline = total
         return delta
+
+
+class CostLedger:
+    """Reconcile native cumulative money separately from token/context samples."""
+
+    def __init__(self, epoch, baseline=0):
+        self.epoch, self.start, self.baseline = epoch, baseline, baseline
+        self.meters = {}
+        self.dirty = set()
+
+    def add(self, meter):
+        self.meters[meter] = meter.bill = Bill()
+
+    def touch(self, meter):
+        self.dirty.add(meter)
+
+    def checkpoint(self, anchor, total, *, background=(), cutoff=0):
+        if total is None:
+            return ()
+        delta = cost_delta(total, self.baseline)
+        if self.baseline is not None and delta is None:
+            return ()  # A reset is not a bill for the intervening replies.
+        self.baseline = total
+        candidates = {anchor, *background, *self.dirty}
+        samples = {}
+        for meter, bill in self.meters.items():
+            sample = {**bill.covered, **meter.priced_requests(settled_only=True, cutoff=cutoff)}
+            if meter in candidates or sample != bill.covered:
+                samples[meter] = sample
+        estimates = {m: self.meters[m].pending(sample)[0] for m, sample in samples.items()}
+        # A multi-reply interval's observed prices can be shown per reply, but
+        # its unattributed remainder must stay on the session (never guess).
+        exact = delta is not None and len(samples) == 1
+        fit = delta is None or sum(e or 0 for e in estimates.values()) <= delta + 1e-9
+        unassigned = delta or 0
+        for meter, sample in samples.items():
+            bill = self.meters[meter]
+            if exact:
+                bill.exact = round((bill.exact or 0) + delta, 9)
+                meter.reply_cost = bill.exact if bill.estimated is None else None
+                unassigned = 0
+            elif estimates[meter] is not None:
+                price = estimates[meter]
+                bill.estimated = round((bill.estimated or 0) + price, 9)
+                if fit:
+                    unassigned -= price
+            bill.covered.update(sample)
+        marker = self.meters[anchor]
+        marker.unassigned += max(0, unassigned)
+        marker.checkpoint = {"epoch": self.epoch, "base": self.start, "total": total, "at": time.time_ns() // 1000}
+        self.dirty.clear()
+        return samples
+
+
+class Bill:
+    def __init__(self):
+        self.exact = self.estimated = self.checkpoint = None
+        self.covered = {}
+        self.unassigned = 0
+
+    def pending(self, sample):
+        values = [None if v is None else max(0, v - (self.covered.get(k) or 0))
+                  for k, v in sample.items() if k not in self.covered or v != self.covered[k]]
+        known = [v for v in values if v is not None]
+        return (round(sum(known), 9) if known else None), len(known) != len(values)
+
+    def snapshot(self, sample):
+        pending, incomplete = self.pending(sample)
+        return {"exact": self.exact, "allocatedEstimate": self.estimated, "pending": pending, "incomplete": incomplete,
+                **({"checkpoint": self.checkpoint} if self.checkpoint else {}),
+                **({"unassigned": round(self.unassigned, 9)} if self.unassigned > 1e-9 else {})}
 
 
 def historical_reply_costs(rows):
@@ -132,7 +207,7 @@ def estimate(model, rec):
     price = PRICES.get(model.removesuffix("[1m]"))
     if not price or rec.get("speed") not in (None, "standard") or rec.get("tier") not in (None, "standard"):
         return None
-    if not any(k in rec for k in FIELDS):
+    if not any(k in rec for k in (*FIELDS, "webSearch")):
         return None
     inp, out, read = price
     write = rec.get("cacheWrite", 0)
@@ -165,6 +240,7 @@ def request_usage(raw):
 class Meter:
     def __init__(self):
         self.requests = {}
+        self.request_times = {}
         self.streams = {}
         self.latest = None
         self.first = self.last_output = None
@@ -172,6 +248,13 @@ class Meter:
         self.reply_cost = None
         self.settled = {}
         self.init_model = None
+        self.bill = None
+
+    def priced_requests(self, *, settled_only=False, cutoff=0):
+        active = set(self.streams.values()) if settled_only else ()
+        return {key: estimate(r["model"], r) for key, r in self.requests.items()
+                if key not in active and (not cutoff or self.request_times.get(key, 0) <= cutoff)
+                and (r.get("webSearch") or any(r.get(k, 0) for k in FIELDS))}
 
     def observe(self, frame):
         typ = frame.get("type")
@@ -197,6 +280,8 @@ class Meter:
                 return
             if key not in self.requests and not child:
                 self.latest = key
+            if when := frame.get("meterTime"):
+                self.request_times[key] = min(when, self.request_times.get(key, when))
             rec = self.requests.setdefault(key, {"model": model})
             if event == "message_start":
                 self.streams[child] = key
@@ -258,7 +343,7 @@ class Meter:
                 pending.append(orig)
         if pending:
             out["unsettledUsage"] = self.sum_counts(pending)
-            estimates = [estimate(r["model"], r) for r in pending if any(r.get(k, 0) for k in FIELDS)]
+            estimates = [estimate(r["model"], r) for r in pending if r.get("webSearch") or any(r.get(k, 0) for k in FIELDS)]
             if any(v is not None for v in estimates):
                 out["estimatedCostUsd"] = round(sum(v for v in estimates if v is not None), 9)
             if not all(v is not None for v in estimates):
@@ -267,13 +352,15 @@ class Meter:
             # None explicitly means the reported interval is not attributable
             # (e.g. terminal checkpoint covering several replies).
             out["replyCostUsd"] = self.reply_cost
-        prices = [estimate(r["model"], r) for r in rows if any(r.get(k, 0) for k in FIELDS)]
+        prices = list(self.priced_requests().values())
         if known := [v for v in prices if v is not None]:
             out["replyEstimatedCostUsd"] = round(sum(known), 9)
         if any(v is None for v in prices):
             out["replyEstimateIncomplete"] = True
         if res.get("hasUnknownModelCost") is True:
             out["reportedCostIncomplete"] = True
+        if self.bill:
+            out["costLedger"] = self.bill.snapshot(self.priced_requests())
         last = self.requests.get(self.latest, {})
         if "input" in last:
             out["contextUsed"] = last["input"] + last.get("cacheRead", 0) + last.get("cacheWrite", 0)

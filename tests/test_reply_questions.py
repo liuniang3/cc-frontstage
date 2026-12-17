@@ -8,7 +8,7 @@ import time
 
 import pytest
 from playwright.sync_api import expect, sync_playwright
-from metrics import Meter, ReplyLedger, historical_reply_costs
+from metrics import CostLedger, Meter, ReplyLedger, historical_reply_costs, totals
 from native_history import records, transcript_paths
 from offline_lab import NATIVE_QUESTIONS, QUESTIONS_PROMPT
 from test_dsh_browser import browser, btn, emit, window
@@ -31,6 +31,50 @@ def test_checkpoint_deltas_and_unknown_baseline():
     assert unknown.result({**frame(51), "hasUnknownModelCost": True}) is None
     assert unknown.result(frame(52)) is None
     assert ReplyLedger(.9).result(frame(.001)) is None
+
+
+def test_ledger_keeps_gap_and_late_agent_estimates_with_their_owner():
+    ledger = CostLedger("native-process", .2)
+    a, b, c = Meter(), Meter(), Meter()
+    for meter in (a, b, c):
+        ledger.add(meter)
+
+    def request(meter, ident, model, *, parent=None, search=0):
+        meter.observe({"type": "assistant", "parent_tool_use_id": parent, "message": {"id": ident, "model": model,
+            "usage": {"input_tokens": 10_000, "output_tokens": 100, "server_tool_use": {"web_search_requests": search}}}})
+
+    request(a, "a-main", "claude-sonnet-5-5")
+    request(a, "a-front", "claude-haiku-5-5", parent="agent1")
+    assert a.snapshot()["costLedger"]["pending"] == .02205
+    ledger.checkpoint(a, .4)  # includes unobserved WebFetch/compaction/auxiliary cost
+    assert a.snapshot()["costLedger"]["exact"] == .2
+    request(a, "a-background", "claude-haiku-5-5", parent="agent2", search=1)
+    request(a, "a-background", "claude-haiku-5-5", parent="agent2", search=1)  # disk and stream duplicate
+    request(b, "b-stopped", "claude-sonnet-5-5")
+    request(c, "c-next", "claude-sonnet-5-5", search=2)
+    assert a.snapshot()["costLedger"]["pending"] == .01105
+    assert b.snapshot()["costLedger"]["pending"] == .021
+    assert totals({"main": {"costUSD": .5}, "auxiliary": {"costUSD": .36}}, None)["costUsd"] == .86
+    ledger.checkpoint(c, .86)
+    assert [t.snapshot()["costLedger"]["allocatedEstimate"] for t in (a, b, c)] == [.01105, .021, .041]
+    assert [t.snapshot()["costLedger"]["pending"] for t in (a, b, c)] == [None] * 3
+    assert c.snapshot()["costLedger"]["unassigned"] == .38695
+    assert c.snapshot()["costLedger"]["checkpoint"]["total"] == .86
+    assert c.snapshot()["costLedger"]["exact"] is None  # Never say the entire gap is reply C.
+
+
+def test_ledger_retains_in_flight_background_usage_until_a_later_receipt():
+    ledger = CostLedger("job")
+    meter = Meter(); ledger.add(meter)
+    child = {"type": "stream_event", "parent_tool_use_id": "agent1"}
+    meter.observe({**child, "event": {"type": "message_start", "message": {
+        "id": "x", "model": "claude-haiku-5-5", "usage": {"input_tokens": 10_000}}}})
+    ledger.checkpoint(meter, .01)
+    assert meter.snapshot()["costLedger"]["pending"] == .001
+    meter.observe({**child, "event": {"type": "message_stop"}})
+    ledger.checkpoint(meter, .03)
+    bill = meter.snapshot()["costLedger"]
+    assert bill["pending"] is None and bill["exact"] == .03
 
 
 def test_historical_receipts_never_show_raw_cumulative_cost():
@@ -65,6 +109,56 @@ def test_meter_retains_per_reply_estimate_at_session_checkpoint():
     settled = meter.snapshot()
     assert settled["reportedTotals"]["costUsd"] == 4 and settled["replyCostUsd"] is None
     assert settled["replyEstimatedCostUsd"] == .000496 and "estimatedCostUsd" not in settled
+
+
+def test_cost_ui_keeps_late_background_outside_later_checkpoint(lab):
+    from uuid import uuid4
+    from test_reference_browser import add_rows
+
+    cid = new(lab, "后台子代理费用对照")
+    sid = str(uuid4())
+    rows = [(str(uuid4()), role, text) for role, text in [
+        ("user", "请委派后台子代理整理材料。"), ("assistant", "已委派整理。随后收到后台子代理的结果。"),
+        ("user", "检查另一份材料。"), ("assistant", "已核对另一份材料。"),
+    ]]
+    add_rows(lab, cid, rows)
+    first = {"nativeSession": sid, "input": 10_000, "output": 100, "replyCostUsd": .2,
+             "estimatedCostUsd": .01105, "reportedTotals": {"costUsd": .2}}
+    second = {"nativeSession": sid, "input": 34, "output": 18, "replyCostUsd": .2,
+              "reportedTotals": {"costUsd": .4}}
+
+    def store(meta):
+        with sqlite3.connect(lab.data / "history.sqlite3") as db:
+            for i, value in zip((1, 3), meta):
+                db.execute("update messages set meta=? where id=?", (json.dumps(value), rows[i][0]))
+
+    store([first, second])
+    with sync_playwright() as pw:
+        br = browser(pw); pg, errors = window(br, lab)
+        btn(pg, "后台子代理费用对照").click()
+        usage = pg.get_by_role("group", name="此回复用量")
+        meter = pg.get_by_label("会话用量")
+        expect(meter).to_contain_text("API $0.4")
+        emit(pg, "子代理费用-旧口径.png")
+        base = {"epoch": "fixture", "base": 0}
+        first["costLedger"] = {"exact": .2, "pending": .01105, "checkpoint": {**base, "at": 1, "total": .2}}
+        second["costLedger"] = {"exact": .2, "checkpoint": {**base, "at": 2, "total": .4}}
+        store([first, second]); pg.reload(); btn(pg, "后台子代理费用对照").click()
+        expect(usage.first).to_contain_text("API ≈$0.21105")
+        expect(usage.last).to_contain_text("API $0.2")
+        expect(meter).to_contain_text("API ≈$0.41105")
+        emit(pg, "子代理费用-保留迟到费用.png")
+        first["costLedger"]["pending"] = None
+        first["costLedger"]["allocatedEstimate"] = .01105
+        second["costLedger"].update(unassigned=.28895, checkpoint={**base, "at": 3, "total": .7})
+        store([first, second]); pg.reload(); btn(pg, "后台子代理费用对照").click()
+        expect(meter).to_contain_text("API $0.7")
+        btn(meter, "用量明细").click()
+        expect(meter).to_contain_text("其中 $0.28895 为未分配的 CLI 费用")
+        expect(usage.last).to_contain_text("API $0.2")
+        emit(pg, "子代理费用-核对CLI累计账.png")
+        assert not errors and not lab.mock.calls
+        br.close()
 
 
 def test_reply_meter_stream_resume_and_history(lab):

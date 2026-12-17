@@ -4,6 +4,7 @@ import os
 import re
 import sqlite3
 import uuid
+from pathlib import Path
 
 import pytest
 from playwright.sync_api import expect, sync_playwright
@@ -152,6 +153,73 @@ def test_native_scroll_thumb_and_turn_rail_are_drag_targets_not_overlays(lab, th
         assert pg.locator('.dshHistory').evaluate("(el) => getComputedStyle(el, '::-webkit-scrollbar').width") == '11px'
         pg.get_by_role('tab', name='轨迹', exact=True).click()
         assert pg.locator('.dshTrajectory').evaluate("(el) => getComputedStyle(el, '::-webkit-scrollbar').width") == '11px'
+        br.close()
+
+
+def test_turn_rail_follows_a_200_turn_transcript_and_reaches_both_ends(lab):
+    from test_reference_browser import add_rows
+
+    cid = new(lab, "200 轮项目排查")
+    rows = [(str(uuid.uuid4()), role, text) for i in range(1, 201) for role, text in [
+        ("user", f"问题 {i:03d}：请核对这一项的处理结果。"),
+        ("assistant", f"已核对第 {i:03d} 项。\n\n保留原始数据，继续检查下一项。"),
+    ]]
+    add_rows(lab, cid, rows)
+    with sync_playwright() as pw:
+        br = pw.chromium.launch(channel="msedge" if os.name == "nt" else "chromium", headless=True,
+                               ignore_default_args=["--hide-scrollbars"])
+        pg = br.new_page(viewport={"width": 1200, "height": 800}, reduced_motion="reduce")
+        pg.goto(lab.origin + "/#key=" + lab.key)
+        btn(pg, "200 轮项目排查").click()
+        nav = pg.get_by_role("navigation", name="回合导航")
+        rail = nav.locator("[data-more-before]")
+        marks = nav.get_by_role("button")
+        expect(marks).to_have_count(200)
+        stream = pg.locator(".stream")
+
+        def visible(index):
+            mark = marks.nth(index)
+            expect(mark).to_have_attribute("aria-current", "location")
+            expect(mark).to_be_in_viewport(ratio=.95)
+            return mark
+
+        def shot(name):
+            if folder := os.getenv("INKHARBOR_DSH_SHOTS"):
+                pg.screenshot(path=str(Path(folder) / f"回合导航-200轮-{name}.png"))
+
+        visible(199)
+        expect(rail).to_have_attribute("data-more-after", "false")
+        expect(rail).to_have_attribute("data-more-before", "true")
+        shot("底部")
+        stream.evaluate("el => el.scrollTop = 0")
+        visible(0)
+        expect(rail).to_have_attribute("data-more-before", "false")
+        expect(rail).to_have_attribute("data-more-after", "true")
+        shot("顶部")
+        stream.evaluate("(el, id) => {const row = el.querySelector(`[data-message-id='${id}']`); el.scrollTop += row.getBoundingClientRect().top - el.getBoundingClientRect().top - 12;}", rows[198][0])
+        middle = visible(99)
+        expect(rail).to_have_attribute("data-more-before", "true")
+        expect(rail).to_have_attribute("data-more-after", "true")
+        middle.hover()
+        expect(nav).to_contain_text("已核对第 100 项")
+        shot("中部")
+        middle.focus()
+        middle.press("End")
+        expect(marks.last).to_be_focused()
+        marks.last.press("Enter")
+        visible(199)
+        marks.last.focus()
+        marks.last.press("Home")
+        expect(marks.first).to_be_focused()
+        marks.first.press("Enter")
+        visible(0)
+        # The rail can also browse without moving the transcript.
+        rail.evaluate("el => el.scrollTop = 174 * 24")
+        marks.nth(178).click()
+        visible(178)
+        pg.set_viewport_size({"width": 430, "height": 780})
+        visible(178)
+        assert not lab.mock.calls
         br.close()
 
 

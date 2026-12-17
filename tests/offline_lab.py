@@ -692,6 +692,24 @@ def fake_cli():
             if text == 'STOP_LARGE_JOURNAL':
                 f.write((' ' * (512 * 1024) + '\n') * 34)
     emit({'type': 'assistant', 'message': {'id': 'fixture', 'content': [{'type': 'text', 'text': '已生成的正文'}]}})
+    if text in ('COST_ABORT_STATE', 'COST_LATE_STATE'):
+        def cost_frame(mid, model, parent=None):
+            return {'type': 'assistant', 'parent_tool_use_id': parent, 'message': {'id': mid,
+                'model': model, 'usage': {'input_tokens': 10_000, 'output_tokens': 100}, 'content': []}}
+        def cost_state(total):
+            with path.open('a', encoding='utf8') as f:
+                f.write(json.dumps({'type': 'cost-state', 'uuid': str(uuid.uuid4()),
+                    'sessionId': sid, 'totalCostUSD': total}) + '\n')
+        emit(cost_frame('cmd-main', 'claude-sonnet-5-5'))
+        if text == 'COST_ABORT_STATE':
+            cost_state(.6)  # Hidden tool/auxiliary charges despite a missing result.
+            return
+        emit({'type': 'system', 'subtype': 'task_started', 'task_id': 'bg-cost', 'tool_use_id': 'tool-cost'})
+        emit({'type': 'result', 'session_id': sid, 'total_cost_usd': .25})
+        emit(cost_frame('cmd-haiku', 'claude-haiku-5-5', parent='tool-cost'))
+        emit({'type': 'system', 'subtype': 'task_notification', 'task_id': 'bg-cost', 'status': 'completed'})
+        cost_state(.53)  # No second result on stdout; native exit flush carries the rest.
+        return
     if text in ('STOP', 'NO_JOURNAL', 'BAD_INIT', 'STOP_LARGE_JOURNAL'):
         time.sleep(30)
         return

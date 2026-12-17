@@ -1,6 +1,7 @@
 import React, { useMemo, useState, useEffect, useRef, useId } from "react";
 const fields = ["input", "output", "cacheRead", "cacheWrite"];
 const good = (n) => Number.isFinite(n) && n >= 0;
+const usd = n => `$${+n.toFixed(6)}`;
 const fmt = (n) => (good(n) ? new Intl.NumberFormat("zh-CN").format(n) : "—");
 const short = (n) =>
   !good(n)
@@ -18,7 +19,7 @@ const percent = (a, b) =>
     : "—";
 export function sessionMetrics(messages, selection, savedSelection, contextChannel, nativeId) {
   const assistants = messages.filter(x => x.role === "assistant");
-  const rows = assistants.filter(x => !x.meta?.slash || x.meta?.input != null || x.meta?.output != null),
+  const rows = assistants.filter(x => !x.meta?.slash || x.meta?.input != null || x.meta?.output != null || x.meta?.costLedger?.checkpoint),
     meta = rows.map(x => x.meta || {});
   const latest = meta.at(-1) || {};
   const sums = {};
@@ -31,14 +32,7 @@ export function sessionMetrics(messages, selection, savedSelection, contextChann
       .concat(meta.slice(0, Math.max(i, 0)).filter(m => m.unreportedTerminal).map(m => m.unsettledUsage?.[field])).filter(good);
     if (values.length) sums[field] = values.reduce((a, b) => a + b, 0);
   }
-  const costIndex = meta.findLastIndex(m => good(m.reportedTotals?.costUsd));
-  const costTail = tail(costIndex);
-  const estimateRows = [...meta.slice(0, Math.max(costIndex, 0)).filter(m => m.unreportedTerminal), ...costTail];
-  const estimates = estimateRows.map(m => m.estimatedCostUsd).filter(good);
-  const estimateOnly = costIndex < 0 || estimates.length > 0;
-  const incomplete = estimateRows.some(m => m.estimateIncomplete || m.reportedCostIncomplete);
-  const cost = costIndex >= 0 || estimates.length ? (costIndex >= 0 ? meta[costIndex].reportedTotals.costUsd : 0)
-    + estimates.reduce((a, b) => a + b, 0) : null;
+  const {cost, estimateOnly, incomplete, unassigned} = sessionCost(rows, nativeId);
   const channel = m => m.source === "terminal" ? "terminal" : "print";
   const contextRows = assistants.filter(x => x.meta?.contextModel && good(x.meta.contextUsed) &&
     (!contextChannel || channel(x.meta) === contextChannel));
@@ -65,12 +59,55 @@ export function sessionMetrics(messages, selection, savedSelection, contextChann
     turns: messages.filter((x) => x.role === "user").length,
     steps,
     speed: good(latest.output) && ms > 0 ? (latest.output * 1000) / ms : null,
-    cost, estimateOnly, incomplete,
+    cost, estimateOnly, incomplete, unassigned,
     hit: percent(sums.cacheRead, base),
     total: good(base) && good(sums.output) ? base + sums.output : null,
     ctx,
     sums,
   };
+}
+
+function sessionCost(rows, nativeId) {
+  const sessions = new Map();
+  for (const row of rows) {
+    const key = row.meta?.nativeSession || nativeId || "local";
+    if (!sessions.has(key)) sessions.set(key, []);
+    sessions.get(key).push(row);
+  }
+  let cost = 0, unassigned = 0, found = false, estimated = false, reported = false, incomplete = false;
+  for (const session of sessions.values()) {
+    const checkpoints = new Map();
+    let lastLegacy = -1, firstNativeAt = Infinity;
+    session.forEach(({meta: m = {}, created}, i) => {
+      if (m.costLedger?.checkpoint) {
+        const c = m.costLedger.checkpoint;
+        if ((checkpoints.get(c.epoch)?.at ?? -1) < c.at) checkpoints.set(c.epoch, c);
+        firstNativeAt = Math.min(firstNativeAt, c.at);
+      } else if (!m.costLedger && good(m.reportedTotals?.costUsd)) {
+        lastLegacy = i;
+        checkpoints.set("legacy", {total: m.reportedTotals.costUsd, at: (created || 0) * 1000});
+      }
+    });
+    let native = 0;
+    for (const {total, base} of [...checkpoints.values()].sort((a,b) => a.at - b.at)) {
+      if (good(base) && total >= base) cost += Math.max(0, base - native) + total - base;
+      else cost += Math.max(0, total - native);
+      // In a known restore, a new executable can resume from an older native
+      // checkpoint. Keep the previous reported spend; count only new work.
+      native = good(base) ? total : Math.max(native, total);
+      found = reported = true;
+    }
+    session.forEach(({meta: m = {}, created}, i) => {
+      const b = m.costLedger;
+      const legacyPending = m.unreportedTerminal || (i >= lastLegacy && (created || 0) * 1000 >= firstNativeAt) ||
+        (i >= lastLegacy && firstNativeAt === Infinity);
+      const pending = b ? b.pending : legacyPending ? m.estimatedCostUsd : null;
+      if (good(pending)) { cost += pending; found = estimated = true; }
+      incomplete ||= b ? b.incomplete || !!m.reportedCostIncomplete && !b.checkpoint : legacyPending && (m.estimateIncomplete || m.reportedCostIncomplete);
+      if (good(b?.unassigned)) unassigned += b.unassigned;
+    });
+  }
+  return {cost: found ? cost : null, estimateOnly: !reported || estimated, incomplete, unassigned};
 }
 function ContextRing({ pct }) {
   return <svg viewBox="0 0 20 20" aria-hidden="true"><circle cx="10" cy="10" r="7.5" className="ringTrack"/>{pct !== null && <circle cx="10" cy="10" r="7.5" className="ringValue" pathLength="100" strokeDasharray={`${Math.min(pct,100)} 100`} transform="rotate(-90 10 10)"/>}</svg>;
@@ -80,21 +117,25 @@ function ContextRing({ pct }) {
 // represents the whole session. The CLI's cost checkpoint is cumulative.
 export function ReplyUsage({ value }) {
   const m = value?.replyMeter || value;
-  if (!m || ![m.input, m.output, m.replyCostUsd, m.replyEstimatedCostUsd, m.estimatedCostUsd].some(good)) return null;
+  const bill = value?.costLedger;
+  if (!m || (!bill && ![m.input, m.output, m.replyCostUsd, m.replyEstimatedCostUsd, m.estimatedCostUsd].some(good)) ||
+      (bill && ![m.input, m.output, bill.exact, bill.pending, bill.allocatedEstimate].some(good))) return null;
   const ms = m.liveMs || m.durationMs;
   const speed = good(m.output) && ms > 0 ? +(1000 * m.output / ms).toFixed(1) : null;
   const input = good(m.input) ? m.input + (m.cacheRead || 0) + (m.cacheWrite || 0) : null;
-  const reported = m.replyCostUsd;
-  const pending = !m.reportedTotals || good(reported) ? m.estimatedCostUsd : null;
-  const cost = good(reported) ? reported + (good(pending) ? pending : 0) : m.replyEstimatedCostUsd ?? pending;
-  const approximate = !good(reported) || good(pending) || m.estimateIncomplete;
-  const partial = approximate && (good(reported) ? m.estimateIncomplete : m.replyEstimateIncomplete || m.estimateIncomplete);
+  const reported = bill ? bill.exact : m.replyCostUsd;
+  const pending = bill ? bill.pending : !m.reportedTotals || good(reported) ? m.estimatedCostUsd : null;
+  const portions = bill && [reported, pending, bill.allocatedEstimate].filter(good);
+  const cost = bill ? portions.length ? portions.reduce((a,b) => a+b, 0) : null :
+    good(reported) ? reported + (good(pending) ? pending : 0) : m.replyEstimatedCostUsd ?? pending;
+  const approximate = !good(reported) || good(pending) || (bill ? good(bill.allocatedEstimate) || bill.incomplete : m.estimateIncomplete);
+  const partial = approximate && (bill ? bill.incomplete : good(reported) ? m.estimateIncomplete : m.replyEstimateIncomplete || m.estimateIncomplete);
   const basis = !good(cost) ? "CLI 没有报告这条回复的可用费用"
-    : approximate ? `${partial ? "按已知用量部分估算" : "按这条回复的用量和模型费率估算"}，不是实扣`
-    : "这条回复的 CLI 费用差额，不是实扣";
+    : approximate ? `${partial ? "按已知用量部分估算" : "含按模型费率估算的费用"}：计入可读取的主回复、子代理和工具用量，未能归属的 CLI 费用看会话用量，不是实扣`
+    : "这条回复的 CLI 账单差额，含 CLI 已记账的子代理、工具与辅助调用，不是实扣";
   return <div className="replyUsage" role="group" aria-label="此回复用量">
     <span>{speed ?? "—"} tok/s</span>
-    <span title={basis}>API {good(cost) ? `${approximate ? "≈" : ""}$${+cost.toFixed(6)}` : "—"}</span>
+    <span title={basis}>API {good(cost) ? `${approximate ? "≈" : ""}${usd(cost)}` : "—"}</span>
     <span>缓存命中 {percent(m.cacheRead, input)}</span>
   </div>;
 }
@@ -145,6 +186,8 @@ export function Metrics({ detail, selection, selectedLabel, resolvedModel, conte
     {panel === "usage" && <div className="meterPopover" aria-label="用量明细面板"><strong>会话用量 · CLI 计量</strong>
       <div>{m.turns} 轮 · {fmt(m.steps)} 步 · 共 {fmt(m.total)} tokens</div><div>输入 {fmt(m.sums.input)} · 输出 {fmt(m.sums.output)}</div>
       <div>缓存读取 {fmt(m.sums.cacheRead)} · 写入 {fmt(m.sums.cacheWrite)} · 缓存命中 {m.hit}</div>
-      <div>API {priced && good(m.cost) ? "≈" : ""}{cost}（{m.incomplete ? "已知用量的部分估算" : m.estimateOnly ? "按模型费率预估" : "CLI 报告"}，不是实扣）</div><small>速度按最新一轮已报告的输出计；未报告的值显示 —。</small></div>}
+      <div>API {priced && good(m.cost) ? "≈" : ""}{cost}（{m.incomplete ? "已知用量的部分估算" : m.estimateOnly ? "含用量估算" : "CLI 报告"}，不是实扣）</div>
+      {m.unassigned > 0 && <div title="这笔费用已计入总额，但 CLI 没有报告它属于哪条回复。">其中 {usd(m.unassigned)} 为未分配的 CLI 费用（可能含后台任务、工具或辅助调用）</div>}
+      <small>包含 CLI 已记账的全部用量；未结算时按能读取的主回复、子代理和工具用量估算。速度按最新一轮输出计。</small></div>}
   </section>;
 }

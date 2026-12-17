@@ -48,16 +48,49 @@ function splitTurns(messages) {
 }
 function TurnNavigator({ turns, selected, go }) {
   const [preview, setPreview] = useState(null);
-  return <div className={cx(rail.slot, "dshTurnSlot")} aria-label="回合导航"><div className={cx(rail.frame, "dshTurnRail")}>
-    <div className={rail.scroller}><div className={rail.marks} style={{ height: turns.length * TURN_PITCH }}>
+  const scroller = useRef(null);
+  const [edges, setEdges] = useState(0);
+  const selectedIndex = Math.max(0, turns.findIndex(t => t.id === selected));
+  function updateEdges() {
+    const box = scroller.current;
+    if (box) setEdges((box.scrollTop > 1 ? 1 : 0) | (box.scrollHeight - box.clientHeight - box.scrollTop > 1 ? 2 : 0));
+  }
+  function reveal(index) {
+    const box = scroller.current;
+    if (!box?.clientHeight) return;
+    const y = index * TURN_PITCH, inset = TURN_PITCH;
+    if (y < box.scrollTop + inset || y + TURN_PITCH > box.scrollTop + box.clientHeight - inset) {
+      box.scrollTop = y - (box.clientHeight - TURN_PITCH) / 2;
+    }
+    updateEdges();
+  }
+  useLayoutEffect(() => {
+    reveal(selectedIndex);
+    const observer = new ResizeObserver(() => reveal(selectedIndex));
+    observer.observe(scroller.current);
+    return () => observer.disconnect();
+  }, [selectedIndex, turns.length]);
+  function railKey(e, i) {
+    const page = Math.max(1, Math.floor(scroller.current.clientHeight / TURN_PITCH) - 1);
+    const next = {ArrowUp: i - 1, ArrowDown: i + 1, PageUp: i - page, PageDown: i + page, Home: 0, End: turns.length - 1}[e.key];
+    if (next === undefined) return;
+    e.preventDefault();
+    const index = Math.max(0, Math.min(turns.length - 1, next));
+    scroller.current.firstElementChild.children[index]?.focus({ preventScroll: true });
+  }
+  return <nav className={cx(rail.slot, "dshTurnSlot")} aria-label="回合导航"><div className={cx(rail.frame, "dshTurnRail")}>
+    <div ref={scroller} className={rail.scroller} onScroll={updateEdges}
+      data-more-before={Boolean(edges & 1)} data-more-after={Boolean(edges & 2)}><div className={rail.marks} style={{ height: turns.length * TURN_PITCH }}>
       {turns.map((turn, i) => <button key={turn.id} type="button" className={cx(rail.mark, turn.id === selected && rail.markActive, turn.answer?.state === "running" && rail.markBusy, preview?.id === turn.id && rail.markPreview)}
         style={{ top: i * TURN_PITCH }} aria-current={turn.id === selected ? "location" : undefined} aria-label={`第 ${i+1} 轮：${(turn.user?.text || "回复").slice(0, 72)}`}
-        onFocus={() => setPreview(turn)} onBlur={() => setPreview(null)} onPointerEnter={() => setPreview(turn)} onPointerLeave={() => setPreview(null)}
+        onKeyDown={e => railKey(e, i)} onFocus={() => { reveal(i); setPreview(turn); }} onBlur={() => setPreview(null)} onPointerEnter={() => setPreview(turn)} onPointerLeave={() => setPreview(null)}
         onClick={() => { setPreview(null); go(turn.id); }}/>)}</div></div>
+    {Boolean(edges & 1) && <span className={rail.moreBefore} aria-hidden="true"/>}
+    {Boolean(edges & 2) && <span className={rail.moreAfter} aria-hidden="true"/>}
     {preview && <div className={rail.preview} style={{ "--turn-preview-center": "50%" }} aria-hidden="true">
       <div className={rail.previewPrompt}>{preview.user?.text}</div><div className={rail.previewResponse}>{preview.answer?.text}</div>
     </div>}
-  </div></div>;
+  </div></nav>;
 }
 export function Transcript({ detail, anchor, jump, onLocated, notify, view, setView, titles, onCopyRef, onOpenRef, onFork, allowFork, Mark, onOutput, onOutputMenu }) {
   const turns = useMemo(() => splitTurns(detail.messages), [detail.messages]);
@@ -89,8 +122,13 @@ export function Transcript({ detail, anchor, jump, onLocated, notify, view, setV
     tail.current = near; setFollow(near);
     if (near) { setSelection(turns.at(-1)?.id); return; }
     const line = box.getBoundingClientRect().top + 26;
-    const next = turns.findLast(t => (elements.current.get(t.id)?.getBoundingClientRect().top ?? Infinity) <= line);
-    if (next) setSelection(next.id);
+    let lo = 0, hi = turns.length;
+    while (lo < hi) {
+      const mid = (lo + hi) >>> 1;
+      if ((elements.current.get(turns[mid].id)?.getBoundingClientRect().top ?? Infinity) <= line) lo = mid + 1;
+      else hi = mid;
+    }
+    setSelection(turns[Math.max(0, lo - 1)]?.id);
   }
   const copy = async (text, name) => { try { await navigator.clipboard.writeText(text); notify(`${name}已复制`); } catch { notify("浏览器未允许复制，请选中文字复制。"); } };
   const goToChat = (mid) => { onLocated?.(mid); setView("chat"); };

@@ -92,6 +92,17 @@ def test_explicit_stop_after_result_terminates_only_owned_tree(root):
     assert any('用户停止' in e.get('status', '') for e in job.meta['activity']['events'])
 
 
+@pytest.mark.parametrize(('trigger', 'total'), [('COST_ABORT_STATE', .6), ('COST_LATE_STATE', .53)])
+def test_print_cost_state_reconciles_missing_result_or_late_background(root, trigger, total):
+    desk, job, _, _ = fake_turn(root, trigger)
+    assert job.done.wait(7)
+    (reply,) = [m["meta"] for m in desk.store.detail(job.chat)["messages"] if m["role"] == "assistant"]
+    bill = reply["costLedger"]
+    assert reply["reportedTotals"]["costUsd"] == bill["checkpoint"]["total"] == total
+    assert bill["exact"] == total and bill["pending"] is None
+    assert reply["steps"] == (2 if trigger == 'COST_LATE_STATE' else 1)
+
+
 @pytest.mark.parametrize('trigger, expected', [('RESULT_NO_JOURNAL', 'done'),
     ('RESULT_NO_UUID', 'done'), ('ERROR_NO_JOURNAL', 'error'), ('RESULT_WRONG_ID', 'error')])
 def test_init_and_result_bind_without_transcript_scan(root, monkeypatch, trigger, expected):

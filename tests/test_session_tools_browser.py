@@ -402,10 +402,23 @@ def test_terminal_attachment_skill_and_background_meter(lab):
             assert bg["meta"]["output"] == 54 and notice["meta"]["output"] == 18
             assert bg["meta"]["activity"]["backgroundTasks"] == 0
             assert any("BLUE-19" in event.get("preview", "") for event in bg["meta"]["activity"]["events"])
+            assert bg["meta"]["costLedger"]["pending"] > notice["meta"]["costLedger"]["pending"] > 0
+            box.fill("/cost"); send.click()
+            screen = pg.get_by_role("region", name="原生终端").locator(".xterm-rows")
+            native_cost = re.compile(r"(?:Total|Estimated) cost:\s*(<\s*)?\$\s*([\d.]+)", re.I)
+            expect(screen).to_contain_text(native_cost, timeout=12000)
+            pretty = native_cost.search(screen.inner_text())
+            assert pretty, screen.inner_text()
+            lease = lab.api(f"{conversations}/terminal")["lease"]
+            lab.api(f"{conversations}/terminal/{lease}/input", "POST", {"text": "\x1b"})
+            ready()
             btn(pg, "结束终端连接").click()
             expect(btn(pg, "发送")).to_be_visible(timeout=15000)
-            after = lab.api(conversations)["messages"][-1]["meta"]["reportedTotals"]
+            metas = [r["meta"] for r in lab.api(conversations)["messages"] if r["role"] == "assistant"]
+            after = next(m["reportedTotals"] for m in reversed(metas) if m.get("costLedger", {}).get("checkpoint"))
             assert after["output"] == prior["output"] + 108
+            displayed = float(pretty[2]); precision = len(pretty[2].partition(".")[2])
+            assert (0 <= after["costUsd"] <= displayed if pretty[1] else abs(after["costUsd"] - displayed) <= 10**-precision + 1e-9)
             expect(meter).not_to_contain_text("API ≈$")
             assert not errors
         finally:

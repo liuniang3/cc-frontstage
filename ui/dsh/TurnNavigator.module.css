@@ -21,6 +21,7 @@
 .frame {
   /* The adapter reserves a real slot matching the transcript, above the composer. */
   --turn-rail-band: 100%;
+  --turn-rail-height: min(max(0px, calc(100cqh - 24px)), 420px);
   --turn-preview-height: 100px;
 
   position: absolute;
@@ -31,47 +32,42 @@
   /* Fixed-pitch marks never compress: a ladder taller than the band scrolls
      inside this frame instead of pushing marks under the composer or above
      the scrollport. */
-  max-height: min(
-    max(0px, calc(var(--turn-rail-band) - 64px)),
-    420px
-  );
+  max-height: var(--turn-rail-height);
   contain: layout;
   cursor: pointer;
   pointer-events: auto;
   transform: translateY(-50%);
 }
 
-/* The frame's inner scroller: no visible scrollbar, no scroll chaining into
-   the transcript, and gradient fades over the ends that can still scroll. */
+/* An independent scrollbar and end hints make the remaining turns discoverable. */
 .scroller {
   position: relative;
-  max-height: inherit;
+  max-height: var(--turn-rail-height);
   overflow-y: auto;
   overscroll-behavior: contain;
-  scrollbar-width: none;
 }
 
-.scroller::-webkit-scrollbar {
-  display: none;
+.scroller::-webkit-scrollbar { width: 7px; }
+.scroller::-webkit-scrollbar-thumb {
+  min-height: 28px;
+  border-radius: 5px;
+  background: var(--dsw-alias-label-caption);
 }
-
-.fadeTop {
-  mask-image: linear-gradient(to bottom, transparent 0, #000 24px, #000 100%);
+.moreBefore, .moreAfter {
+  position: absolute;
+  left: 0;
+  width: 20px;
+  height: 12px;
+  display: grid;
+  place-items: center;
+  color: var(--dsw-alias-label-primary);
+  background: var(--dsw-alias-bg-layer-1);
+  pointer-events: none;
 }
-
-.fadeBottom {
-  mask-image: linear-gradient(to bottom, #000 0, #000 calc(100% - 24px), transparent 100%);
-}
-
-.fadeTop.fadeBottom {
-  mask-image: linear-gradient(
-    to bottom,
-    transparent 0,
-    #000 24px,
-    #000 calc(100% - 24px),
-    transparent 100%
-  );
-}
+.moreBefore { top: 0; }
+.moreAfter { bottom: 0; }
+.moreBefore::before, .moreAfter::before { content: ''; width: 5px; height: 5px; border: solid currentColor; border-width: 1px 0 0 1px; transform: rotate(45deg); }
+.moreAfter::before { transform: rotate(225deg); }
 
 .marks {
   position: relative;

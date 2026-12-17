@@ -4,6 +4,7 @@ import json
 import os
 import re
 import stat
+from bisect import bisect_right
 from datetime import datetime
 from functools import lru_cache
 from pathlib import Path
@@ -37,6 +38,45 @@ def local_entry(p, mode):
         )
     except OSError:
         return False
+
+
+def agent_paths(main):
+    directory = main.with_suffix("") / "subagents"
+    if local_entry(directory, stat.S_ISDIR):
+        yield from (p for p in directory.glob("agent-*.jsonl") if local_entry(p, stat.S_ISREG))
+
+
+def archived_agent_usage(path, sid, starts):
+    """An imported branch keeps only meter samples, not child transcripts."""
+    children = {}
+    times = [start[0] for start in starts]
+    for agent in agent_paths(path):
+        first = 0
+        try:
+            with agent.open("rb") as f:
+                while line := f.readline(LINE_LIMIT + 1):
+                    if len(line) > LINE_LIMIT:
+                        while line and not line.endswith(b"\n"):
+                            line = f.readline(LINE_LIMIT)
+                        continue
+                    if not re.search(rb'"type"\s*:\s*"(?:assistant|user)"', line) or b'"api-request' in line:
+                        continue
+                    try:
+                        row = json.loads(line)
+                    except (ValueError, RecursionError):
+                        continue
+                    if not isinstance(row, dict) or row.get("sessionId") != sid:
+                        continue
+                    first = first or stamp(row.get("timestamp"))
+                    i = bisect_right(times, first) - 1
+                    if i < 0 or row.get("type") != "assistant" or row.get("isApiErrorMessage"):
+                        continue
+                    message = row.get("message")
+                    if isinstance(message, dict):
+                        children.setdefault(starts[i][1], []).append({k: message[k] for k in ("id", "model", "usage") if k in message})
+        except OSError:
+            continue
+    return children
 
 
 def config_home():
@@ -220,6 +260,8 @@ def records(path, folder):
         if row:
             branch.append(row)
     branch.reverse()
+    starts = sorted((when, uid) for role, _, uid, when, _ in branch if role == "user" and when)
+    child_usage = archived_agent_usage(path, sid, starts) if starts else {}
     rows = []
     meter = Meter()
     answer, questions = [], []
@@ -248,6 +290,8 @@ def records(path, folder):
         if role == "user":
             flush()
             meter = Meter()
+            for sample in child_usage.get(uid, ()):
+                meter.observe({"type": "assistant", "message": sample, "isSidechain": True})
             turn_start = when
             last_assistant = None
             rows.append((uid, role, text, when, {"source": "native"}))
@@ -392,7 +436,7 @@ def restore_question_receipts(messages, folder, sid):
             row["meta"] = {**m, "questionHistory": [*m["activity"].get("questionHistory", []), *items]}
 
 
-def saved_cost(folder, sid):
+def saved_cost_state(folder, sid):
     # CLI 2.1.337 restores the last native cost-state even in a fresh --resume
     # process. This is read before launching it, not from another writer.
     for path in transcript_paths(folder, sid):
@@ -416,10 +460,15 @@ def saved_cost(folder, sid):
                     if isinstance(r, dict) and (r.get("type"), r.get("sessionId")) == ("cost-state", sid):
                         found = r
                 if found:
-                    return totals(None, found.get("totalCostUSD"), found.get("hasUnknownModelCost") is True).get("costUsd")
+                    return {k: found[k] for k in ("uuid", "timestamp", "modelUsage", "totalCostUSD", "hasUnknownModelCost") if k in found}
         except OSError:
             continue
     return None
+
+
+def saved_cost(folder, sid):
+    state = saved_cost_state(folder, sid) or {}
+    return totals(state.get("modelUsage"), state.get("totalCostUSD"), state.get("hasUnknownModelCost") is True).get("costUsd")
 
 
 def display_path(path):

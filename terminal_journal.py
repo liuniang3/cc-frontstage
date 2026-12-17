@@ -1,15 +1,14 @@
 """Read new records from the owned terminal's Claude Code journals, never PTY text."""
 import json
 import re
-import stat
 import time
 
 from activity import Activity
 from diagnostics import clean
 from uuid import uuid4
-from metrics import Meter, model_id, totals
+from metrics import CostLedger, Meter, model_id, totals
 from output_files import OutputTracker, snapshot as file_snapshot
-from native_history import UUID, local_entry, stamp, transcript_paths, visible
+from native_history import UUID, agent_paths, saved_cost, stamp, transcript_paths, visible
 
 # Skip transport/auth/config records without decoding them. Native output is
 # projected to the same text, usage and activity fields as the print channel.
@@ -88,6 +87,32 @@ class Tail:
                 return item
 
 
+class AgentJournals:
+    """Track request IDs in child journals, including writes after the main result."""
+
+    def __init__(self, folder, sid, *, existing=True):
+        self.folder, self.sid = folder, sid
+        self.main = None
+        self.tails = {}
+        self.locate(existing)
+
+    def locate(self, existing=False):
+        if not self.main:
+            paths = transcript_paths(self.folder, self.sid)
+            if paths:
+                self.main = paths[0]
+        if self.main:
+            for path in agent_paths(self.main):
+                if path not in self.tails:
+                    self.tails[path] = Tail(path, existing)
+
+    def read(self, drain=False):
+        for path, tail in self.tails.items():
+            for row in tail.read(drain=drain):
+                if row.get("sessionId") == self.sid:
+                    yield path.stem, row
+
+
 class Turn:
     def __init__(self, uid, body, when, access, *, slash=None, capture_images=None, tracker=None, images=()):
         self.uid, self.body, self.when, self.access = uid, body, when, access
@@ -115,7 +140,7 @@ class Turn:
         msg = row["message"]
         error = row.get("error") or row.get("isApiErrorMessage")
         event = {"type": row["type"], "message": msg, "parent_tool_use_id": child, "error": error,
-                 "tool_use_result": row.get("toolUseResult")}
+                 "tool_use_result": row.get("toolUseResult"), "meterTime": stamp(row.get("timestamp"))}
         self.meter.observe(event)
         self.activity.feed(event)
         if self.tracker:
@@ -180,7 +205,8 @@ class TerminalJournal:
         self.track_outputs = track_outputs
         self.baseline = file_snapshot(folder) if track_outputs else None
         self.main = None
-        self.agents = {}
+        self.agents = AgentJournals(folder, sid)
+        self.costs = CostLedger(str(uuid4()), saved_cost(folder, sid) if self.agents.main else 0)
         self.agent_turns = {}
         self.agent_tools = {}
         self.tasks = {}
@@ -194,16 +220,9 @@ class TerminalJournal:
         self._locate(existing=True)
 
     def _locate(self, existing=False):
-        if not self.main:
-            paths = transcript_paths(self.folder, self.sid)
-            if paths:
-                self.main = Tail(paths[0], existing)
-        if self.main:
-            directory = self.main.path.with_suffix("") / "subagents"
-            if local_entry(directory, stat.S_ISDIR):
-                for p in directory.glob("agent-*.jsonl"):
-                    if p not in self.agents and local_entry(p, stat.S_ISREG):
-                        self.agents[p] = Tail(p, existing)
+        self.agents.locate(existing)
+        if not self.main and self.agents.main:
+            self.main = Tail(self.agents.main, existing)
 
     def picture_refs(self, blocks, text):
         uploaded = [v for k, v in self.uploads.copy().items() if k in text]
@@ -258,6 +277,7 @@ class TerminalJournal:
         tracker = OutputTracker(self.folder, True, baseline=self.baseline) if self.track_outputs else None
         turn = self.turns_by_id[row["uuid"]] = Turn(item["id"], item["text"], item["when"], row.get("permissionMode"), slash=slash,
                                                     capture_images=self.capture_images, tracker=tracker, images=item["images"])
+        self.costs.add(turn.meter)
         turn.queue_group = group
         turn.notice = notice
         if not notice:
@@ -270,7 +290,8 @@ class TerminalJournal:
         models = row.get("modelUsage")
         cost = row.get("totalCostUSD")
         unknown = row.get("hasUnknownModelCost") is True
-        if not totals(models, cost, unknown):
+        ledger = totals(models, cost, unknown)
+        if not ledger:
             return
         # A native cost-state covers all preceding turns in this session,
         # including requests logged to subagent journals rather than the main file.
@@ -282,6 +303,7 @@ class TerminalJournal:
             t.unreported = False
         metered[-1].meter.observe({"type": "result", "modelUsage": models, "total_cost_usd": cost,
                                   "hasUnknownModelCost": unknown})
+        self.costs.checkpoint(metered[-1].meter, ledger.get("costUsd"), cutoff=stamp(row.get("timestamp")))
         self.changed.update(metered)
 
     @property
@@ -338,6 +360,7 @@ class TerminalJournal:
                 task = tag(blocks, "task-id")
                 turn = self.tasks.get(task) or turn
                 if turn and task:
+                    self.costs.touch(turn.meter)
                     turn.activity.feed({"type":"system", "subtype":"task_notification", "task_id": task,
                         "tool_use_id": tag(blocks, "tool-use-id"), "summary": tag(blocks, "result") or tag(blocks, "summary"),
                         "status": tag(blocks, "status")})
@@ -348,6 +371,10 @@ class TerminalJournal:
                     self.next_notice = row
                 return
             result = row.get("toolUseResult")
+            if turn and isinstance(result, dict) and isinstance(result.get("agentId"), str):
+                agent = "agent-" + result["agentId"]
+                self.agent_turns.setdefault(agent, turn)
+                self.agent_tools[agent] = next((b.get("tool_use_id") for b in blocks if isinstance(b, dict) and b.get("type") == "tool_result"), None) if isinstance(blocks, list) else None
             if turn and isinstance(result, dict) and result.get("isAsync") and isinstance(result.get("agentId") or result.get("taskId") or result.get("backgroundTaskId"), str):
                 task = result.get("agentId") or result.get("taskId") or result["backgroundTaskId"]
                 tool_id = next((b.get("tool_use_id") for b in blocks if isinstance(b, dict) and b.get("type") == "tool_result"), None) if isinstance(blocks, list) else None
@@ -384,7 +411,10 @@ class TerminalJournal:
         if not turn:
             return
         if child:
-            turn = self.agent_turns.setdefault(child, turn)
+            if child not in self.agent_turns:
+                when = stamp(row.get("timestamp"))
+                self.agent_turns[child] = max((t for t in self.turns_by_id.values() if t.when <= when), key=lambda t: t.when, default=turn)
+            turn = self.agent_turns[child]
             group = self.agent_tools.get(child)
             if not group:
                 group = self.agent_tools[child] = "cli-" + child
@@ -419,12 +449,12 @@ class TerminalJournal:
         if self.main:
             for row in self.main.read(drain=closing):
                 if row["type"] == "cost-state":
-                    checkpoint = row, tuple(self.turns_by_id.values())
+                    if row.get("sessionId") in (None, self.sid):
+                        checkpoint = row, tuple(self.turns_by_id.values())
                 else:
                     self.take(row)
-            for path, tail in self.agents.items():
-                for row in tail.read(drain=closing):
-                    self.take(row, path.stem)
+            for child, row in self.agents.read(drain=closing):
+                self.take(row, child)
         if checkpoint:
             self.settle(*checkpoint)
         busy = status in ("busy", "running", "working", "waiting", "waiting_for_input", "needs_attention", "blocked")

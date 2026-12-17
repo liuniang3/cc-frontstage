@@ -6,7 +6,6 @@ from pathlib import Path
 from diagnostics import clean
 from activity import ident
 from collections import deque
-from copy import deepcopy
 from types import SimpleNamespace
 from app_version import VERSION
 from attachments import AttachmentError, MAX_TOTAL_BYTES, StagedAttachments, clipboard_attachments, decode_attachments
@@ -33,11 +32,11 @@ from engine import (
     user_turn,
 )
 from native_models import model_catalogue, session_context
-from metrics import ReplyLedger, historical_reply_costs, model_id
+from metrics import CostLedger, historical_reply_costs, model_id, totals
 from image_preview import ImageVault, project_image
-from native_history import confirmed_turn, discover, restore_question_receipts, saved_cost
+from native_history import confirmed_turn, discover, restore_question_receipts, saved_cost_state, stamp
 from native_console import Console, INPUT_STATUS, native_status, attach_target, registration
-from terminal_journal import TerminalJournal
+from terminal_journal import AgentJournals, TerminalJournal
 from quota import Quota
 from folders import local_folder, choose_folder
 from skills_catalog import skill_profile, native_skill_entries
@@ -1042,18 +1041,53 @@ class Desk:
         report=getattr(j,"codex_report",None); writing_report=False
         native_foreground = False
         user_id = None
-        costs = ReplyLedger(None if "--resume" in args else 0)
+        previous_cost_state = saved_cost_state(folder, native) if "--resume" in args and "--fork-session" not in args else None
+        def state_total(state):
+            state = state or {}
+            return totals(state.get("modelUsage"), state.get("totalCostUSD"), state.get("hasUnknownModelCost") is True).get("costUsd")
+
+        costs = CostLedger(j.id, state_total(previous_cost_state) if "--resume" in args else 0)
+        agents = AgentJournals(folder, native)
+        request_owners = {}
+        last_agents = 0
 
         def reply(mid, slash=None, skill=None):
             images = getattr(self, "images", None)
             capture = (lambda blocks: images.blocks(j.chat, blocks)) if images else None
             turn = SimpleNamespace(mid=mid, out=Transcript(j.access, capture), slash=slash, skill=skill,
                 state="running", note="", users=[], outputs=[], changed=True, started=False, selection=j.selection.copy(),
-                tracker=OutputTracker(folder, WIN), reply_meter=None, notified=False)
+                tracker=OutputTracker(folder, WIN), notified=False, opened=int(time.time() * 1000))
             if last_init:
                 turn.out.feed(last_init)
             replies.append(turn)
+            costs.add(turn.out.meter)
             return turn
+
+        def read_agents(force=False):
+            nonlocal last_agents
+            if not force and time.monotonic() - last_agents < .5:
+                return False
+            last_agents = time.monotonic()
+            agents.locate()
+            changed = False
+            for agent, row in agents.read(drain=force):
+                if agent not in ownership and (when := stamp(row.get("timestamp"))):
+                    ownership[agent] = next((t for t in reversed(replies) if t.opened <= when), replies[0])
+                msg = row.get("message")
+                if row.get("type") != "assistant" or not isinstance(msg, dict) or not isinstance(msg.get("id"), str):
+                    continue
+                owner = request_owners.setdefault(msg["id"], ownership.get(agent, foreground))
+                owner.out.meter.observe({"type": "assistant", "message": msg, "isSidechain": True, "error": row.get("isApiErrorMessage")})
+                changed = owner.changed = True
+            return changed
+
+        def checkpoint(turn, total):
+            for sample in costs.checkpoint(turn.out.meter, total, background=(
+                    t.out.meter for t in replies if t is not turn and t.out.activity.tasks)):
+                sample.settle()
+            for t in replies:
+                # A checkpoint can reprice a previous reply without changing its text.
+                t.changed = True
 
         def open_reply(slash=None, skill=None, user=None):
             row = self.store.stream_row(j.chat, "assistant", meta={"replyTo": user} if user else None)
@@ -1084,8 +1118,6 @@ class Desk:
                 meta["nativeResults"] = total_results
             if goodnative and turn.slash != "context":
                 meta["nativeSession"] = goodnative
-            if turn.reply_meter:
-                meta["replyMeter"] = turn.reply_meter.snapshot()
             return meta
 
         def emit_frame(force=False):
@@ -1219,8 +1251,6 @@ class Desk:
             emit_frame()
             if foreground.tracker.can_write:
                 foreground.tracker.baseline = file_snapshot(folder)
-            if "--resume" in args and "--fork-session" not in args:
-                costs.baseline = saved_cost(folder, native)
             proc = subprocess.Popen(args, cwd=folder, env=cli_env(), stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                     stderr=subprocess.PIPE, creationflags=HIDDEN, start_new_session=not WIN)
             tree = ProcessTree(proc)
@@ -1236,8 +1266,9 @@ class Desk:
             dirty = False
             while True:
                 try:
-                    line = frames.get(timeout=.12 if dirty else None)
+                    line = frames.get(timeout=.12 if dirty else .5)
                 except queue.Empty:
+                    read_agents()
                     dirty = not emit_frame()
                     continue
                 if line is None:
@@ -1279,15 +1310,13 @@ class Desk:
                         # Some native inputs can be picked up at a tool boundary
                         # rather than after result. Future frames belong to them.
                         foreground.state = "done"
-                        # No result separates the two replies. Estimate that
-                        # interval instead of billing all of it to the next one.
-                        costs.baseline = None
+                        # Preserve this owner even if only the CLI ledger saw
+                        # the interrupted/merged interval's auxiliary work.
+                        costs.touch(foreground.out.meter)
                         if not foreground.out.activity.tasks:
                             foreground.out.activity.finish()
                         foreground.changed = True
                     if foreground.state != "running" and (delivery or followup):
-                        if any(foreground.out.meter.snapshot().get("unsettledUsage", {}).values()):
-                            costs.baseline = None  # A prior reply still has post-result charges.
                         drain_input(None)
                         foreground = open_reply(*(delivery[1:] if delivery else ()), user=delivered if delivery else None)
                     if delivery:
@@ -1307,10 +1336,13 @@ class Desk:
                     if isinstance(task, str):
                         if subtype == "task_started":
                             ownership[task] = foreground
+                            ownership["agent-" + task.removeprefix("agent-")] = foreground
                         if isinstance(tool, str) and subtype == "task_started":
                             ownership[tool] = foreground
                         if subtype in ("task_notification", "task_progress", "task_updated"):
                             dest = ownership.get(task, foreground)
+                            if subtype == "task_notification":
+                                costs.touch(dest.out.meter)
                     j.task_event(ev)
                     if subtype == "background_tasks_changed" and isinstance(ev.get("tasks"), list):
                         reported = {ident(task) for task in j.background}
@@ -1324,24 +1356,24 @@ class Desk:
                                 turn.out.activity.tasks.difference_update(obsolete)
                                 turn.changed = True
                 if isinstance(child, str) and (owner := ownership.get(child)) is not None and owner is not foreground:
-                    owner.out.activity.feed(ev)
-                    owner.changed = True
-                    # Keep the session meter's existing routing. The receipt
-                    # stays with the reply that owns this background request.
-                    if typ in ("assistant", "stream_event"):
-                        for turn in (owner, foreground):
-                            if turn.reply_meter is None:
-                                turn.reply_meter = deepcopy(turn.out.meter)
-                        owner.reply_meter.observe(ev)
-                        costs.baseline = None  # A result spanning two replies cannot price either one.
-                    foreground.out.meter.observe(ev)
+                    dest = owner
+                    dest.out.activity.feed(ev)
+                    dest.out.meter.observe(ev)
                 else:
                     dest.out.feed(ev)
                     dest.tracker.feed(ev)
-                    if dest.reply_meter:
-                        # Native result usage may span both owners; use its
-                        # clock but the reply's own sampled usage for the receipt.
-                        dest.reply_meter.observe({"type": "result", "duration_ms": ev.get("duration_ms")} if typ == "result" else ev)
+                frame = ev.get("event") if typ == "stream_event" else ev
+                msg = frame.get("message") if isinstance(frame, dict) else None
+                if isinstance(msg, dict):
+                    if isinstance(msg.get("id"), str):
+                        request_owners[msg["id"]] = dest
+                    for block in msg.get("content") if isinstance(msg.get("content"), list) else ():
+                        if isinstance(block, dict) and block.get("type") == "tool_use" and block.get("name") in ("Agent", "Task") and isinstance(block.get("id"), str):
+                            ownership.setdefault(block["id"], dest)
+                        if isinstance(block, dict) and block.get("type") == "tool_result":
+                            receipt = ev.get("tool_use_result") or ev.get("toolUseResult")
+                            if isinstance(receipt, dict) and isinstance(receipt.get("agentId"), str):
+                                ownership["agent-" + receipt["agentId"]] = ownership.get(block.get("tool_use_id"), dest)
                 dest.changed = foreground.changed = True
                 if dest is not foreground and dest.state != "running" and not dest.out.activity.tasks:
                     dest.out.activity.finish()
@@ -1355,18 +1387,19 @@ class Desk:
                     native_foreground = False
                     out = foreground.out
                     if out.init_sid == out.sid == native:
-                        out.meter.reply_cost = costs.result(ev)
-                        if foreground.reply_meter:
-                            foreground.reply_meter.reply_cost = out.meter.reply_cost
+                        read_agents(force=True)
+                        checkpoint(foreground, totals(ev.get("modelUsage"), ev.get("total_cost_usd"),
+                                                     ev.get("hasUnknownModelCost") is True).get("costUsd"))
                         if foreground.slash != "context":
                             goodnative = native
-                    else:
-                        costs.baseline = None
                     update_inputs(foreground)
                     settle(foreground)
                     drain_input(PRINT_IDLE_SECONDS if j.replay and not (j.read_only or j.literal_one) else .25)
                 elif prev_tasks and not has_background() and foreground.state != "running":
+                    read_agents(force=True)
                     drain_input(PRINT_IDLE_SECONDS)
+                else:
+                    read_agents()
                 phase = ("generating" if foreground.state == "running" else
                          "background" if j.background else "finishing")
                 dirty = not emit_frame(force=typ == "result" or subtype == "task_notification")
@@ -1407,6 +1440,14 @@ class Desk:
                 proc.stdout.close()
                 if stderr_thread is None or not stderr_thread.is_alive():
                     proc.stderr.close()
+                read_agents(force=True)
+                if initialized and last_init and last_init.get("session_id") == native and (state := saved_cost_state(folder, native)) and state != previous_cost_state:
+                    total = state_total(state)
+                    if total is not None and (costs.baseline is None or total > costs.baseline):
+                        # CLI persists post-result charges on orderly exit. This
+                        # may cover a stopped reply or work owned by an older turn.
+                        foreground.out.meter.observe({"type": "result", "modelUsage": state.get("modelUsage"), "total_cost_usd": total})
+                        checkpoint(foreground, total)
             if report and not initialized: self.codex.db.settle(report,"unknown" if writing_report else "failed")
             out = foreground.out
             if foreground.slash != "context" and out.result is None and initialized and out.init_sid == native:
@@ -1435,8 +1476,7 @@ class Desk:
                 for turn in replies:
                     if turn.out.activity.finished is None or turn.out.activity.tasks:
                         turn.out.activity.finish(stopped=bool(j.stop_reason))
-                        turn.changed = True
-                foreground.changed = True
+                    turn.changed = True  # Persist metering emitted between saves, including older owners.
                 try:
                     update_inputs(foreground)
                     emit_frame(force=True)
