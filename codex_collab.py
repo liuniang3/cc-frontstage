@@ -173,7 +173,7 @@ class Collaboration:
 
     def panel(self, cid):
         enabled = self.db.enabled(cid)
-        links = self.work.present(self.db.links(cid)) if enabled else []
+        links = self.work.present(self.db.links(cid), chat=cid) if enabled else []
         flags = self.db.get("select focus from cx_chats where chat=?", (cid,))
         actions = self.db.get("select id,kind,thread,args,state,error from cx_actions where chat=? and state in ('confirm','queued','claimed','unknown','failed') order by at", (cid,)) if enabled else []
         return {
@@ -312,6 +312,14 @@ class Collaboration:
             return {**self.panel(cid), 'offerReleaseSettings': waiting and self.release_settings.offer()}
         if op == 'canceltakeover':
             self.work.cancel_takeover(cid, tid)
+            return self.panel(cid)
+        if op == 'forceprepare':
+            return self.work.prepare_force(cid, tid)
+        if op == 'forcecancel':
+            self.work.cancel_force(cid, tid, a.get('token'))
+            return {'cancelled': True}
+        if op == 'forceconfirm':
+            self.work.force_takeover(cid, tid, a.get('token'))
             return self.panel(cid)
         if op == 'open':
             return open_desktop(tid)

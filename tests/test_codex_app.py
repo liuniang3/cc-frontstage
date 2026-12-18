@@ -485,10 +485,13 @@ def test_desktop_release_wait_skips_active_times_out_and_can_cancel(tmp_path, mo
         cx.work.advance_takeover(tid,now)
         assert calls == [tid] and intent.deadline == now + RELEASE_TIMEOUT and intent.state == 'releasing'
         cx.work.advance_takeover(tid,intent.deadline)
-        assert tid not in cx.work.waiting and '等待超时' in cx.work.errors[tid]
-        assert cx.work.request_takeover(cid,tid)
+        assert cx.work.waiting[tid].state == 'timedout' and '等待超时' in cx.work.errors[tid]
+        assert cx.panel(cid)['links'][0]['canForce']
+        other = d.store.create(); cx.db.enable(other, True); cx.db.link(other,tid,'同一测试会话')
+        assert cx.work.request_takeover(other,tid)
         intent = cx.work.waiting[tid]
-        cx.work.cancel_takeover(cid,tid)
+        assert intent.chat == other
+        cx.work.cancel_takeover(other,tid)
         before = calls.copy()
         cx.work.advance_takeover(tid,intent.next_try + 1)
         assert before == calls and tid not in cx.work.waiting
@@ -496,3 +499,155 @@ def test_desktop_release_wait_skips_active_times_out_and_can_cancel(tmp_path, mo
     finally:
         cx.shutdown()
         d.store.close()
+
+
+def test_desktop_force_targets_require_package_and_live_ancestry():
+    from codex_desktop import DESKTOP_FAMILY, Process, desktop_targets
+
+    rows = [
+        Process(10, 1, 100, DESKTOP_FAMILY),
+        Process(11, 10, 110), Process(12, 11, 120),
+        Process(20, 1, 105, 'OpenAI.ChatGPT-Desktop_2p2nqsd0c76g0'),
+        Process(21, 20, 115), Process(22, 10, 116, 'OpenAI.ChatGPT-Desktop_2p2nqsd0c76g0'),
+        Process(30, 10, 95),  # former child of a now-recycled parent PID
+        Process(31, 10, 100),  # unverified ancestry with equal timestamps
+        Process(32, 10, 115, None),  # package identity could not be queried
+        Process(40, 1, 112),  # independently launched Codex CLI
+        Process(45, 10, 113), Process(46, 45, 119, DESKTOP_FAMILY),  # workbench tree
+        Process(50, 10, 114, DESKTOP_FAMILY), Process(51, 50, 120),  # explicit own server exclusion
+        Process(60, 1, 111, 'OpenAI.Codex_test_otherfamily'),
+        Process(70, 1, 112, DESKTOP_FAMILY),  # desktop in tray, no window needed
+    ]
+    assert {p.pid for p in desktop_targets(reversed(rows), {45, 50})} == {10, 11, 12, 70}
+
+
+def test_force_takeover_confirmation_cancel_and_writer_timeout(tmp_path, monkeypatch):
+    d = SimpleNamespace(store=Store(tmp_path/'workbench.db'), root=tmp_path,
+                        index_changed=lambda:None, on_task_finished=lambda:None)
+    cx = Collaboration(d, home=tmp_path/'empty-codex')
+    cid = d.store.create(); cx.db.enable(cid, True)
+    tid = str(uuid.uuid4()); cx.db.link(cid,tid,'仅测试会话')
+    closes = []
+    writer = RpcError({'message': 'thread already has an active writer'})
+    def acquire(*args, **kwargs):
+        raise writer
+    monkeypatch.setattr(cx.work, 'acquire', acquire)
+    monkeypatch.setattr(cx, 'refresh', lambda _: None)
+    monkeypatch.setattr('codex_workspace.close_desktop', lambda protected: closes.append(protected))
+    def op(verb, **args):
+        return cx.ui(cid, verb, {'thread':tid, **args})
+    try:
+        with pytest.raises(Problem, match='状态已变化'):
+            op('forceprepare')
+        op('takeover')
+        first = op('forceprepare')
+        assert not first['active'] and not closes
+        op('forcecancel', token=first['token'])
+        with pytest.raises(Problem, match='重新确认'):
+            op('forceconfirm', token=first['token'])
+        second = op('forceprepare')
+        cx.db.update_thread(tid, state='waiting')
+        with pytest.raises(Problem, match='重新确认'):
+            op('forceconfirm', token=second['token'])
+        assert not closes
+        third = op('forceprepare')
+        assert third['active']
+        result = op('forceconfirm', token=third['token'])['links'][0]
+        assert closes == [set()] and result['takeover'] == 'forced' and not result['canForce']
+        with pytest.raises(Problem, match='状态已变化'):
+            op('forceconfirm', token=third['token'])
+        intent = cx.work.waiting[tid]
+        cx.work.advance_takeover(tid, intent.next_try)
+        assert intent.state == 'forced' and not cx.work.errors.get(tid)
+        cx.work.advance_takeover(tid, intent.deadline)
+        result = cx.panel(cid)['links'][0]
+        assert '强制接管超时' in result['problem'] and result['ownership'] == 'desktop' and result['canForce']
+        assert closes == [set()]
+    finally:
+        cx.shutdown()
+        d.store.close()
+
+
+@pytest.mark.parametrize('phase', ['idle', 'streaming', 'approval'])
+def test_official_force_takeover_preserves_completed_history(tmp_path, monkeypatch, phase):
+    import codex_desktop
+    from codex_app_server import Cli
+    from codex_events import desktop_snapshot, locate, tail
+
+    with codex_fixture(tmp_path, monkeypatch) as fx:
+        exe = Path(os.environ['CCF_CODEX'])
+        cli = Cli((str(exe),), exe, 'bundled')
+        notices = []
+        desktop = AppServer(fx.home, fx.project, lambda _, msg: notices.append(msg), lambda _: None,
+                            resolve=lambda: cli, unload_delay=None)
+        d = SimpleNamespace(store=Store(tmp_path/'workbench.db'), root=tmp_path, workspace=fx.project,
+                            index_changed=lambda:None, on_task_finished=lambda:None)
+        cx = Collaboration(d, home=fx.home)
+        verifier = AppServer(fx.home, fx.project, lambda *_:None, lambda *_:None, resolve=lambda:cli)
+        cid = d.store.create(); cx.db.enable(cid, True)
+        opened = []
+        monkeypatch.setattr('codex_workspace.open_desktop', lambda tid: opened.append(tid))
+        try:
+            gen = desktop.ensure()
+            tid = desktop.call(gen,'thread/start',{'cwd':str(fx.project), 'approvalPolicy':'untrusted'})['thread']['id']
+            def start(prompt):
+                return desktop.call(gen,'turn/start',{'threadId':tid, 'input':[{'type':'text','text':prompt,'text_elements':[]}]})['turn']['id']
+            first = start('保留已完成的历史')
+            wait_for(lambda:any(m.get('method')=='turn/completed' and m['params']['turn']['id']==first for m in notices),15)
+            if phase == 'streaming':
+                start('STREAM_QA')
+                assert fx.server.partial.wait(15)
+            if phase == 'approval':
+                start('APPROVE_QA')
+                wait_for(lambda:any(m.get('method') == COMMAND and 'id' in m for m in notices),15)
+            path = wait_for(lambda:locate(fx.home,tid,managed=True),8)
+            cx.db.link(cid, tid, '隔离强制接管')
+            cx.db.update_thread(tid, path=str(path), project=str(fx.project))
+            assert cx.work.request_takeover(cid,tid)
+            ticket = cx.work.prepare_force(cid,tid)
+            assert ticket['active'] == (phase != 'idle')
+            proc = desktop.process  # only the official process this test just started
+            work_pid = cx.work.app.process.pid if cx.work.app.process else None
+            def only_test_process(processes, protected):
+                assert proc.pid not in protected and proc.poll() is None
+                if work_pid:
+                    assert work_pid in protected
+                selected = [entry for entry in processes if entry.pid == proc.pid]
+                assert len(selected) == 1
+                return selected
+            # Never run the production selector against the actual desktop.
+            # The retained Popen handle pins this test-owned PID until after exit.
+            monkeypatch.setattr(codex_desktop, 'desktop_targets', only_test_process)
+            cx.work.force_takeover(cid, tid, ticket['token'])
+            assert proc.poll() is not None
+            fx.server.gate.set()
+            end, complete = tail(path, None)
+            snapshot = desktop_snapshot(path, end)
+            with path.open('ab') as f:
+                f.write(b'{"type":"event_msg","payload":{"type":"task_complete"')
+            assert tail(path, None) == (end, complete)
+            assert desktop_snapshot(path, None) == snapshot
+            cx.work.advance_takeover(tid, cx.work.waiting[tid].next_try)
+            row = cx.panel(cid)['links'][0]
+            assert row['ownership'] == 'workbench' and '手动打开' in row['notice'] and not opened
+            assert cx.work.app.online() and not (fx.project/'approved.txt').exists()
+            actual = cx.work.app.call(cx.work.app.generation,'thread/turns/list',{'threadId':tid,'itemsView':'full'})['data']
+            kept = next(t for t in actual if t['id']==first)
+            assert kept['status'] == 'completed' and '保留已完成的历史' in str(kept['items']) and 'APP_SERVER_OK' in str(kept['items'])
+            with pytest.raises(RpcError) as busy:
+                verifier.call(verifier.ensure(),'thread/resume',{'threadId':tid,'excludeTurns':True})
+            assert busy.value.writer
+            follow = cx.work.send(tid, '恢复后继续')
+            wait_for(lambda: any(r['turn']==follow['turn'] and r['kind']=='turn_completed' for r in cx.db.read(cid,tid,full=True)['events']),15)
+            _, appended = tail(path, end)
+            assert any(e['turn']==follow['turn'] and e['kind']=='turn_completed' for e in appended)
+            cx.work.unload(tid, cx.work.app.generation)
+            vg = verifier.ensure()
+            verifier.call(vg, 'thread/resume', {'threadId':tid, 'excludeTurns':True})
+            reloaded = verifier.call(vg,'thread/turns/list',{'threadId':tid,'itemsView':'full'})['data']
+            assert {first, follow['turn']} <= {t['id'] for t in reloaded if t['status']=='completed'}
+        finally:
+            verifier.close()
+            desktop.close()
+            cx.shutdown()
+            d.store.close()

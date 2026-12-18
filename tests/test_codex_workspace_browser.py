@@ -180,10 +180,45 @@ def test_browser_questions_and_handoff_states(tmp_path, monkeypatch):
                 expect(pg.get_by_text('已恢复原设置',exact=False)).to_be_visible()
                 assert config.read_bytes() == original
                 pg.keyboard.press('Escape')
-                links['links'][0]['takeover']=''
+                links['links'][0]['takeover']='timedout'
+                links['links'][0]['canForce']=True
                 links['links'][0]['problem']='等待超时：Codex 仍持有写入权。'
                 expect(panel.get_by_text('等待超时',exact=False)).to_be_visible()
                 expect(btn(panel,'尝试交还给 Claude')).to_be_enabled()
+                force_calls = []
+                def force(route):
+                    verb = route.request.url.rsplit('/',1)[-1]
+                    force_calls.append((verb, route.request.post_data_json))
+                    if verb == 'forceprepare':
+                        route.fulfill(json={'token':str(len(force_calls)), 'active':links['links'][0]['takeover']=='active'})
+                    elif verb == 'forcecancel':
+                        route.fulfill(json={'cancelled':True})
+                    else:
+                        links['links'][0].update(takeover='',canForce=False,problem='',ownership='workbench',
+                                                 notice='已接管写入。之后可手动打开 Codex。')
+                        route.fulfill(json=links)
+                pg.route('**/codex/force*',force)
+                btn(panel,'强制接管').click()
+                force_dlg = pg.get_by_role('dialog',name='强制接管 Codex 会话？')
+                expect(force_dlg).to_contain_text('未发送的草稿可能丢失')
+                expect(force_dlg.get_by_text('当前会话正在运行',exact=False)).to_have_count(0)
+                assert force_calls == [('forceprepare', {'thread':tid})]
+                with pg.expect_response('**/codex/forcecancel'):
+                    pg.keyboard.press('Escape')
+                expect(force_dlg).not_to_be_visible()
+                assert force_calls[-1] == ('forcecancel', {'thread':tid,'token':'1'})
+                links['links'][0].update(takeover='active',problem='')
+                expect(panel.get_by_text('结束或在桌面端停止后',exact=False)).to_be_visible()
+                btn(panel,'强制接管').click()
+                expect(force_dlg.locator('strong')).to_contain_text('当前会话正在运行或等待审批')
+                expect(force_dlg).to_contain_text('需要你手动重新打开')
+                assert [verb for verb,_ in force_calls] == ['forceprepare','forcecancel','forceprepare']
+                with pg.expect_response('**/codex/forceconfirm'):
+                    btn(force_dlg,'关闭 Codex 并接管').click()
+                expect(panel.get_by_text('已接管写入',exact=False)).to_be_visible()
+                expect(btn(panel,'在 Codex 中接手')).to_be_enabled()
+                expect(composer).to_have_value('交接时保留的草稿')
+                assert force_calls[-1] == ('forceconfirm', {'thread':tid,'token':'3'})
                 assert not errors
                 br.close()
         finally:

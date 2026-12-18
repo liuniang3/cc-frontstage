@@ -117,6 +117,7 @@ export function CodexPanel({cid, api, notify, Dialog, detail, titles, onOpenRef,
   const [form, setForm] = useState(null), [models, setModels] = useState([]), [pendingId, setPendingId] = useState(''), [confirmation, setConfirmation] = useState(null);
   const [enableIntent, setEnableIntent] = useState(null);
   const [releaseOffer, setReleaseOffer] = useState(false);
+  const [forceOffer, setForceOffer] = useState(null);
   const [busy, setBusy] = useState(''), [fault, setFault] = useState(''), [flash, refresh] = useState(0), [custom, setCustom] = useState(null);
   const [page, setPage] = useState({ tid:'', events:[], live:[] });
   const scroller = useRef(null), stick = useRef(true), submitting = useRef(false), known = useRef(new Set());
@@ -205,6 +206,12 @@ export function CodexPanel({cid, api, notify, Dialog, detail, titles, onOpenRef,
   function defer() {deferredQuestions.add(pendingId); setFault(''); setPendingId('')}
   const request = requests.find(x => x.id === pendingId && !x.sending);
   const requestLink = status?.links.find(x => x.id === request?.thread);
+  const isTakingOver = link?.takeover && link.takeover !== 'timedout';
+  function finishForce(op) {
+    const {thread, token} = forceOffer;
+    setForceOffer(null);
+    return act(op, {thread, token});
+  }
   const saveSettings = (k, v, confirm = false) => act('settings', {thread:tid, ...link.options, [k]:v, confirmFullAccess:confirm});
   if (!status) return <div className="cxPanel"><p>正在加载 Codex 工作区…</p></div>;
   return <section className="cxWorkspace" aria-label="Codex 工作区">
@@ -250,17 +257,22 @@ export function CodexPanel({cid, api, notify, Dialog, detail, titles, onOpenRef,
             {['frontstage','desktop'].map(o=>status.links.some(r=>r.origin===o)&&<optgroup key={o} label={o==='frontstage'?'工作台创建':'桌面关联'}>{status.links.filter(r=>r.origin===o).map(r=><option value={r.id} key={r.id}>{r.title} · {states[r.state] || r.state}</option>)}</optgroup>)}
           </select></label>
           <div className="cxTools">
-            {link.ownership==='desktop' ? <>{link.takeover ? <button type="button" disabled={!!busy} onClick={()=>act('canceltakeover',{thread:tid})}>取消等待</button> :
+            {link.ownership==='desktop' ? <>{isTakingOver ? <button type="button" disabled={!!busy || link.takeover==='closing'} onClick={()=>act('canceltakeover',{thread:tid})}>取消等待</button> :
               <button type="button" disabled={!!busy} onClick={async()=>{const r=await act('takeover',{thread:tid});if(r?.offerReleaseSettings)setReleaseOffer(true)}}>{link.origin==='frontstage'?'尝试交还给 Claude':'接管写入'}</button>}
-              {!link.takeover && <button type="button" onClick={()=>act('open',{thread:tid})}>在 Codex 中打开 <ArrowUpRight size={13}/></button>}</> :
+              {link.canForce && <button type="button" className="cxForce" disabled={!!busy} onClick={async()=>{const offer=await act('forceprepare',{thread:tid});if(offer)setForceOffer({...offer,thread:tid})}}>强制接管</button>}
+              {!isTakingOver && <button type="button" onClick={()=>act('open',{thread:tid})}>在 Codex 中打开 <ArrowUpRight size={13}/></button>}</> :
               <button type="button" disabled={!!busy || link.ownership==='releasing'} onClick={()=>act('handoff',{thread:tid})}>在 Codex 中接手 <ArrowUpRight size={13}/></button>}
             {moving && <button type="button" onClick={()=>act('interrupt',{thread:tid})}><Square size={12}/>中断</button>}
           </div>
           {link.ownership==='desktop' && link.origin==='frontstage' && <small>已交给 Codex 桌面端，工作台只读跟踪。</small>}
-          {link.takeover && <p className="cxAlert" role="status">{link.takeover==='active'
-            ? 'Codex 桌面端正在运行或等待审批。结束或在桌面端停止后会自动接管。'
-            : '正在等待 Codex 桌面端释放… 请在桌面端切换到别的会话。'}</p>}
+          {isTakingOver && <p className="cxAlert" role="status">{{
+            active:'Codex 桌面端正在运行或等待审批。结束或在桌面端停止后会自动接管。',
+            releasing:'正在等待 Codex 桌面端释放… 请在桌面端切换到别的会话。',
+            closing:'正在关闭 Codex 桌面端…',
+            forced:'正在等待写入锁释放…',
+          }[link.takeover]}</p>}
           {link.problem && <p className="cxAlert" role="status">{link.problem}</p>}
+          {link.notice && <p role="status">{link.notice}</p>}
           {link.requiresFullAccess && <button type="button" onClick={()=>setConfirmation('project')}>确认项目的完全访问</button>}
           {link.ownership!=='desktop' && <details className="cxSetup"><summary>模型、思考与权限{link.settingsPending && ' · 下轮生效'}</summary>
             <Settings values={link.options} models={models} effectiveModel={link.model} busy={!!busy} set={saveSettings} needsFull={!status.fullAccessConfirmed ? ()=>setConfirmation('settings') : null}/>
@@ -280,10 +292,19 @@ export function CodexPanel({cid, api, notify, Dialog, detail, titles, onOpenRef,
     </form>}
     {request && Dialog && <RequestDialog key={request.id} request={request} link={requestLink} Dialog={Dialog} close={defer} busy={busy==='respond'} error={fault} waiting={requests.length}
       onReply={async (decision, answers)=>{if(await act('respond',{thread:request.thread,id:request.id,decision,answers})){deferredQuestions.add(request.id);setPendingId('')}}}/>}
-    {releaseOffer && Dialog && !request && <Dialog title="让 Codex 桌面端更快释放会话" eyebrow="CODEX · 接管写入" close={()=>setReleaseOffer(false)} closeOnBackdrop={false} className="cxDialog">
+    {forceOffer && Dialog && !request && <Dialog title="强制接管 Codex 会话？" eyebrow="CODEX · 接管写入" close={()=>finishForce('forcecancel')} closeOnBackdrop={false} className="cxDialog">
+      <div className="cxApproval">
+        {forceOffer.active && <strong className="cxAlert">当前会话正在运行或等待审批，强制接管会中断它。</strong>}
+        <p>这会关闭整个 Codex 桌面端。所有桌面会话中正在运行的任务都会中断，待审批事项会作废，未发送的草稿可能丢失。</p>
+        <p>工作台会尝试立即接管此会话。Codex 桌面端需要你手动重新打开。</p>
+        <footer><button className="quiet" onClick={()=>finishForce('forcecancel')}>取消</button>
+          <button className="danger" onClick={()=>finishForce('forceconfirm')}>关闭 Codex 并接管</button></footer>
+      </div>
+    </Dialog>}
+    {releaseOffer && Dialog && !request && !forceOffer && <Dialog title="让 Codex 桌面端更快释放会话" eyebrow="CODEX · 接管写入" close={()=>setReleaseOffer(false)} closeOnBackdrop={false} className="cxDialog">
       <CodexReleaseSetting api={api} notify={notify} offer close={()=>setReleaseOffer(false)}/>
     </Dialog>}
-    {confirmation && Dialog && !request && <Dialog title="确认完全访问" eyebrow="CODEX · 权限" close={()=>setConfirmation(null)} closeOnBackdrop={false} className="cxDialog">
+    {confirmation && Dialog && !request && !forceOffer && <Dialog title="确认完全访问" eyebrow="CODEX · 权限" close={()=>setConfirmation(null)} closeOnBackdrop={false} className="cxDialog">
       <div className="cxApproval"><p>完全访问允许 Codex 在沙箱之外读写。只在你信任的项目中使用。</p><footer><button className="quiet" onClick={()=>setConfirmation(null)}>取消</button>
         <button className="primary" onClick={async()=>{const c=confirmation;setConfirmation(null);if(c==='settings'){await saveSettings('sandbox','danger-full-access',true)}else if(c==='create'){setForm({...form,sandbox:'danger-full-access',confirmFullAccess:true})}else{await act('confirmfull',{thread:tid,confirmFullAccess:true})}}}>确认完全访问</button></footer></div>
     </Dialog>}

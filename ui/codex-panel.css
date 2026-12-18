@@ -89,4 +89,5 @@
 .cxApproval p{margin:0;color:var(--muted)}
 .cxApproval code,.cxApproval pre{white-space:pre-wrap;overflow-wrap:anywhere;padding:8px;border-radius:7px;background:var(--bg);border:1px solid var(--line);max-height:220px;overflow:auto;margin:0}
 .cxApproval footer{display:flex;justify-content:flex-end;flex-wrap:wrap;gap:7px;padding-top:9px}
+.cxPanel button.cxForce{color:var(--warn,#b67930)}
 .codexReleaseSetting { margin: 12px 0; padding: 10px 12px; overflow-wrap: anywhere; }

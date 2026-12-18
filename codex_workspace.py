@@ -1,6 +1,7 @@
 """Own Codex subscriptions, project notifications and expose native user decisions."""
 
 import json
+import secrets
 import threading
 import time
 from collections import defaultdict
@@ -10,7 +11,7 @@ from pathlib import Path
 from codex_app_events import (COMMAND, FILE, QUESTION, diff_event, event, item_event,
                               plan_event, request_details, turn_event)
 from codex_app_server import AppServer, Disconnected, RpcError
-from codex_desktop import open_desktop
+from codex_desktop import close_desktop, open_desktop
 from codex_events import locate, tidy, SENSITIVE
 from codex_release import DELAY
 from engine import Problem
@@ -22,6 +23,9 @@ FULL = '首次使用完全访问，请先在工作区确认。'
 BUSY = 'Codex 桌面端仍在使用这个会话 · 只读。'
 RELEASE_TIMEOUT = DELAY + 15
 DESKTOP_WORKING = ('running', 'waiting', 'stalled')
+FORCE_STATES = ('active', 'releasing', 'timedout')
+FORCE_TIMEOUT = 10
+FORCE_DONE = '已接管写入。之后可手动打开 Codex；要交回此会话，请点「在 Codex 中接手」。'
 
 
 @dataclass
@@ -30,6 +34,7 @@ class Takeover:
     state: str = 'releasing'
     deadline: float | None = None
     next_try: float = 0
+    confirmation: tuple[str, float, bool] | None = None
 
 
 class TakeoverCancelled(Exception):
@@ -70,6 +75,8 @@ class Workspace:
         self.taking = {}                 # stop writes immediately; drain the current turn
         self.waiting = {}                # desktop -> workbench, pending user intent
         self.errors = {}
+        self.notices = {}
+        self.desktop_close = threading.Lock()
         self.needs_full = set()
         self.questions = {}
         self.humans = defaultdict(int)
@@ -98,7 +105,7 @@ class Workspace:
             self.models = (gen, rows)
         return rows
 
-    def present(self, rows):
+    def present(self, rows, *, chat=None):
         with self.changed:
             for row in rows:
                 tid = row['id']
@@ -110,8 +117,10 @@ class Workspace:
                                     ('workbench' if live and live['ready'] else 'restoring')
                                     if row['owner'] == 'workbench' else 'desktop')
                 row['problem'] = self.errors.get(tid, '')
+                row['notice'] = self.notices.get(tid, '')
                 pending = self.waiting.get(tid)
                 row['takeover'] = pending.state if pending else ''
+                row['canForce'] = bool(pending and pending.chat == chat and pending.state in FORCE_STATES)
                 row['requiresFullAccess'] = tid in self.needs_full
                 row['settingsPending'] = bool(live and row['options'] != live['options'])
                 if live and live['turn']:
@@ -292,8 +301,10 @@ class Workspace:
     def request_takeover(self, cid, tid):
         with self.gates[tid]:
             with self.changed:
-                if tid in self.waiting:
+                if (pending := self.waiting.get(tid)) and pending.state != 'timedout':
                     return False
+                self.waiting.pop(tid, None)
+                self.notices.pop(tid, None)
             active = self.desktop_active(tid)
             if not active:
                 try:
@@ -311,33 +322,92 @@ class Workspace:
 
     def cancel_takeover(self, cid, tid):
         with self.changed:
-            if (intent := self.waiting.get(tid)) and intent.chat == cid:
+            if (intent := self.waiting.get(tid)) and intent.chat == cid and intent.state != 'closing':
                 self.waiting.pop(tid)
                 self.errors.pop(tid, None)
+
+    def prepare_force(self, cid, tid):
+        with self.gates[tid]:
+            active = self.desktop_active(tid)
+            with self.changed:
+                intent = self.force_intent(cid, tid)
+                token = secrets.token_urlsafe(24)
+                intent.confirmation = token, time.monotonic() + 120, active
+        return {'token': token, 'active': active}
+
+    def force_intent(self, cid, tid):
+        intent = self.waiting.get(tid)
+        if (not intent or intent.chat != cid or intent.state not in FORCE_STATES or
+                self.db.thread(tid)['owner'] != 'desktop' or self.cx.stop.is_set()):
+            raise Problem('会话接管状态已变化，请重新检查。', 409)
+        return intent
+
+    def cancel_force(self, cid, tid, token):
+        with self.changed:
+            intent = self.waiting.get(tid)
+            if intent and intent.chat == cid and intent.confirmation and intent.confirmation[0] == token:
+                intent.confirmation = None
+
+    def force_takeover(self, cid, tid, token):
+        if not self.desktop_close.acquire(blocking=False):
+            raise Problem('另一次强制接管正在关闭 Codex 桌面端。', 409)
+        try:
+            with self.gates[tid]:
+                active = self.desktop_active(tid)
+                with self.changed:
+                    intent = self.force_intent(cid, tid)
+                    confirm = intent.confirmation
+                    if not confirm or confirm[0] != token:
+                        raise Problem('请重新确认强制接管。', 409)
+                    intent.confirmation = None
+                    if time.monotonic() > confirm[1] or (active and not confirm[2]):
+                        raise Problem('会话状态已变化，请重新确认强制接管。', 409)
+                    intent.state = 'closing'
+                    self.errors.pop(tid, None)
+                try:
+                    own = self.app.process
+                    close_desktop({own.pid} if own and own.poll() is None else set())
+                except (Problem, OSError) as exc:
+                    with self.changed:
+                        intent.state = 'timedout'
+                        self.errors[tid] = str(exc) if isinstance(exc, Problem) else '无法关闭 Codex 桌面端。'
+                    return
+                with self.changed:
+                    intent.state = 'forced'
+                    intent.next_try = time.monotonic()
+                    intent.deadline = intent.next_try + FORCE_TIMEOUT
+        finally:
+            self.desktop_close.release()
+            self.cx.ready.set()
 
     def advance_takeover(self, tid, now):
         with self.gates[tid]:
             with self.changed:
                 intent = self.waiting.get(tid)
-                if not intent or now < intent.next_try:
+                if not intent or intent.state in ('closing', 'timedout') or now < intent.next_try:
                     return
                 intent.next_try = now + 1
+                forced = intent.state == 'forced'
             try:
                 if not self.db.enabled(intent.chat):
                     self.cancel_takeover(intent.chat, tid)
                     return
                 self.db.linked(intent.chat, tid)
-                active = self.desktop_active(tid)
-                with self.changed:
-                    if self.waiting.get(tid) is not intent:
-                        return
-                    if active:
-                        intent.state, intent.deadline = 'active', None
-                        return
-                    intent.state = 'releasing'
-                    if intent.deadline is None:
-                        intent.deadline = now + RELEASE_TIMEOUT
-                self.acquire(tid, intent=intent)
+                if not forced:
+                    active = self.desktop_active(tid)
+                    with self.changed:
+                        if self.waiting.get(tid) is not intent:
+                            return
+                        if active:
+                            intent.state, intent.deadline = 'active', None
+                            return
+                        intent.state = 'releasing'
+                        if intent.deadline is None:
+                            intent.deadline = now + RELEASE_TIMEOUT
+                self.acquire(tid, intent=intent, recover=forced)
+                if forced:
+                    with self.changed:
+                        self.notices[tid] = FORCE_DONE
             except TakeoverCancelled:
                 return
             except (Problem, OSError) as exc:
@@ -348,7 +418,10 @@ class Workspace:
                         self.errors.pop(tid, None)
                         if now < intent.deadline:
                             return
-                        self.errors[tid] = '等待超时：Codex 仍持有写入权。请在桌面端切走此会话；如果刚设置了释放延迟，请先手动重启 Codex，再试一次。'
+                        self.errors[tid] = ('强制接管超时：会话仍被另一个 Codex 进程占用。' if forced else
+                            '等待超时：Codex 仍持有写入权。请在桌面端切走此会话；如果刚设置了释放延迟，请先手动重启 Codex，再试一次。')
+                        intent.state = 'timedout'
+                        return
                     else:
                         self.errors[tid] = str(exc) if isinstance(exc, Problem) else '无法读取 Codex 会话状态。'
                     self.waiting.pop(tid, None)
@@ -374,6 +447,7 @@ class Workspace:
             with self.changed:
                 self.taking[tid] = True
                 self.errors.pop(tid, None)
+                self.notices.pop(tid, None)
         self.cx.ready.set()
         return {'pending': True}
 
