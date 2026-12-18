@@ -12,7 +12,7 @@ import uuid
 
 import pytest
 
-from codex_app_events import FILE, item_event
+from codex_app_events import COMMAND, FILE, item_event
 from codex_app_server import AppServer, child_environment, find_cli, RpcError
 from codex_collab import Collaboration
 from engine import Problem
@@ -319,17 +319,28 @@ def test_crash_restore_takeover_and_single_writer(tmp_path, monkeypatch):
             assert opened==[tid] and cx.db.thread(tid)['owner']=='desktop'
             assert cx.work.app.online() and tid in cx.work.closed
             other.call(g,'thread/resume',{'threadId':tid})
-            with pytest.raises(RpcError,match='只读'):
-                cx.ui(cid,'takeover',{'thread':tid})
+            waiting = cx.ui(cid,'takeover',{'thread':tid})
+            assert waiting['links'][0]['takeover'] == 'releasing' and waiting['offerReleaseSettings']
             assert cx.db.thread(tid)['owner']=='desktop'
             with pytest.raises(Problem,match='只读'):
                 cx.work.send(tid,'不应送达')
-            other.call(g,'turn/start',{'threadId':tid,'input':[{'type':'text','text':'模拟桌面续写','text_elements':[]}]})
-            wait_for(lambda:len(fx.server.calls)>before,15)
-            other.close()
-            cx.ui(cid,'takeover',{'thread':tid})
+            other.call(g,'turn/start',{'threadId':tid,'input':[{'type':'text','text':'STREAM_QA','text_elements':[]}]})
+            assert fx.server.partial.wait(10)
+            def running():
+                cx.refresh(cx.db.thread(tid))
+                return cx.db.thread(tid)['state'] == 'running'
+            wait_for(running,8)
+            cx.work.advance_takeover(tid, cx.work.waiting[tid].next_try)
+            assert not cx.work.loaded(tid) and cx.work.waiting[tid].state == 'active'
+            fx.server.gate.set()
+            wait_for(lambda:other.call(g,'thread/read',{'threadId':tid})['thread']['status']['type']=='idle',15)
+            other.call(g,'thread/unsubscribe',{'threadId':tid})
+            def acquired():
+                cx.work.restore()
+                return cx.work.loaded(tid)
+            wait_for(acquired,8)
             page = cx.db.read(cid,tid,full=True)
-            assert [e['text'] for e in page['events'] if e['kind']=='user_message']==['首次合成消息','模拟桌面续写']
+            assert [e['text'] for e in page['events'] if e['kind']=='user_message']==['首次合成消息','STREAM_QA']
             assert cx.db.thread(tid)['owner']=='workbench'
             assert cx.work.loaded(tid)
             assert completion == [True]  # Recovery and desktop history are not new completions.
@@ -337,3 +348,151 @@ def test_crash_restore_takeover_and_single_writer(tmp_path, monkeypatch):
             other.close()
             cx.shutdown()
             d.store.db.close()
+@pytest.mark.parametrize('delay', [0, 5])
+def test_desktop_config_unload_delay_without_cli_override(tmp_path, monkeypatch, delay):
+    with codex_fixture(tmp_path, monkeypatch) as fx:
+        # A second official process models the desktop's subscription, without
+        # impersonating its client identity or touching the real desktop.
+        from pathlib import Path
+        from codex_app_server import Cli
+        exe = Path(os.environ['CCF_CODEX'])
+        cli = Cli((str(exe),), exe, 'bundled')
+        config = fx.home / 'config.toml'
+        config.write_bytes(f'thread_unload_delay_secs = {delay}\n'.encode() + config.read_bytes())
+        notices = []
+        desktop = AppServer(fx.home, fx.project, lambda _, msg: notices.append(msg), lambda _: None,
+                            resolve=lambda: cli, unload_delay=None)
+        other = AppServer(fx.home, fx.project, lambda *_: None, lambda _: None, resolve=lambda: cli)
+        try:
+            gen, viewer = desktop.ensure(), other.ensure()
+            cfg = desktop.call(gen, 'config/read', {'includeLayers': False})['config']
+            print('unload config', cfg.get('thread_unload_delay_secs'), exe.parent.name)
+            assert cfg.get('thread_unload_delay_secs') == delay
+            thread = desktop.call(gen, 'thread/start', {'cwd': str(fx.project)})['thread']['id']
+            def rpc(server, generation, method, **params):
+                return server.call(generation, method, {'threadId': thread, **params})
+            turn = rpc(desktop, gen, 'turn/start', input=[{'type':'text','text':'STREAM_QA','text_elements':[]}])
+            wait_for(lambda: fx.server.partial.is_set(), 15)
+            g = rpc(other, viewer, 'thread/read', includeTurns=True)['thread']
+            print('foreign active',g.get('status'),[t.get('status') for t in g.get('turns', [])])
+            rpc(desktop, gen, 'thread/unsubscribe')
+            time.sleep(.25 if delay == 0 else 5.2)
+            with pytest.raises(RpcError) as exc:
+                rpc(other, viewer, 'thread/resume', excludeTurns=True)
+            assert exc.value.writer
+            assert not any(m.get('method') == 'thread/closed' and m.get('params',{}).get('threadId') == thread for m in notices)
+            # The check above proves an in-flight turn kept the lock. Subscribe
+            # again, finish that turn, and measure an *idle* unsubscribe.
+            rpc(desktop, gen, 'thread/resume', excludeTurns=True)
+            fx.server.gate.set()
+            wait_for(lambda:any(m.get('method')=='turn/completed' and m.get('params',{}).get('turn',{}).get('id') == turn['turn']['id'] for m in notices),20)
+            for _ in range(3):
+                notices.clear()
+                rpc(desktop, gen, 'thread/unsubscribe')
+                try:
+                    rpc(desktop, gen, 'thread/resume', excludeTurns=True)
+                except RpcError as exc:
+                    assert delay == 0 and 'is closing' in str(exc)
+                    print('zero caused a closing/resume race')
+                    wait_for(lambda:any(m.get('method') == 'thread/closed' for m in notices), 5)
+                    rpc(desktop, gen, 'thread/resume', excludeTurns=True)
+            notices.clear()
+            start = time.monotonic()
+            rpc(desktop, gen, 'thread/unsubscribe')
+            def acquire():
+                try: return rpc(other, viewer, 'thread/resume', excludeTurns=True)
+                except RpcError as err:
+                    if not err.writer: raise
+            result = wait_for(acquire, delay + 9)
+            elapsed = time.monotonic() - start
+            print('idle release secs', round(elapsed,3))
+            assert max(0, delay-.4) <= elapsed <= delay+4 and result['thread']['id'] == thread
+            if delay == 5:
+                approval_thread = desktop.call(gen, 'thread/start', {'cwd':str(fx.project), 'approvalPolicy':'untrusted'})['thread']['id']
+                desktop.call(gen, 'turn/start', {'threadId': approval_thread, 'input':[{'type':'text','text':'APPROVE_QA','text_elements':[]}]})
+                approval = wait_for(lambda:next((m for m in notices if m.get('method') == COMMAND and 'id' in m),None),15)
+                desktop.call(gen, 'thread/unsubscribe', {'threadId': approval_thread})
+                time.sleep(5.25)
+                with pytest.raises(RpcError) as err:
+                    other.call(viewer,'thread/resume',{'threadId':approval_thread})
+                assert err.value.writer and not (fx.project/'approved.txt').exists()
+                assert not any(m.get('method') == 'thread/closed' and m.get('params',{}).get('threadId')==approval_thread for m in notices)
+                desktop.call(gen,'thread/resume',{'threadId':approval_thread})
+                desktop.reply(gen,approval['id'],result={'decision':'decline'})
+                wait_for(lambda:any(m.get('method')=='turn/completed' and m.get('params',{}).get('threadId')==approval_thread for m in notices),15)
+        finally:
+            fx.server.gate.set()
+            other.close()
+            desktop.close()
+
+
+@pytest.mark.parametrize('existing', [False, True])
+def test_desktop_release_setting_backup_and_undo_preserve_bytes(tmp_path, existing):
+    from codex_release import KEY, DELAY, ReleaseSettings
+
+    store = Store(tmp_path/'private.db')
+    home = tmp_path/'codex-fixture';home.mkdir()
+    config = home/'config.toml'
+    first = b'"thread_unload_delay_secs"  =  3_20 # preserve formatting\r\n' if existing else b''
+    original = b'\xef\xbb\xbf' + first + b'# keep\r\n[example]\r\nthread_unload_delay_secs = 99 # not a top-level key\r\n'
+    config.write_bytes(original)
+    setting = ReleaseSettings(home, store)
+    try:
+        assert setting.offer() and not setting.offer()
+        with pytest.raises(Problem,match='请确认'):
+            setting.change('enable',False)
+        assert config.read_bytes() == original and not list(home.glob('*.bak'))
+        assert setting.change('enable',True) == {'enabled':True,'managed':True,'delay':DELAY,'recommended':DELAY}
+        expected = (original.replace(b'3_20',str(DELAY).encode(),1) if existing else
+                    original[:3] + f'{KEY} = {DELAY}\r\n'.encode() + original[3:])
+        assert config.read_bytes() == expected
+        assert [f.read_bytes() for f in home.glob('*.bak')] == [original]
+        latest = b'# independently edited\r\n'
+        config.write_bytes(expected + latest)
+        assert not setting.change('undo',True)['managed']
+        assert config.read_bytes() == original + latest
+        assert len(list(home.glob('*.bak'))) == 2
+        assert not setting.offer()
+    finally:
+        store.close()
+
+
+def test_desktop_release_wait_skips_active_times_out_and_can_cancel(tmp_path, monkeypatch):
+    from codex_workspace import RELEASE_TIMEOUT
+    from uuid import uuid4
+    d = SimpleNamespace(store=Store(tmp_path/'workbench.db'), root=tmp_path,
+                        index_changed=lambda:None, on_task_finished=lambda:None)
+    cx = Collaboration(d,home=tmp_path/'empty-codex')
+    cid = d.store.create(); cx.db.enable(cid, True)
+    tid = str(uuid4()); cx.db.link(cid,tid,'仅测试会话')
+    monkeypatch.setattr(cx, 'refresh', lambda row:None)
+    calls = []
+    writer = RpcError({'message': 'thread already has an active writer'})
+    def acquire(thread, **kwargs):
+        calls.append(thread)
+        raise writer
+    monkeypatch.setattr(cx.work, 'acquire', acquire)
+    try:
+        for status in ('running','waiting'):
+            cx.work.cancel_takeover(cid,tid)
+            cx.db.update_thread(tid,state=status)
+            assert cx.work.request_takeover(cid,tid)
+            intent = cx.work.waiting[tid]
+            cx.work.advance_takeover(tid,intent.next_try + 60)
+            assert intent.state == 'active' and intent.deadline is None and not calls
+        cx.db.update_thread(tid,state='completed')
+        now = intent.next_try
+        cx.work.advance_takeover(tid,now)
+        assert calls == [tid] and intent.deadline == now + RELEASE_TIMEOUT and intent.state == 'releasing'
+        cx.work.advance_takeover(tid,intent.deadline)
+        assert tid not in cx.work.waiting and '等待超时' in cx.work.errors[tid]
+        assert cx.work.request_takeover(cid,tid)
+        intent = cx.work.waiting[tid]
+        cx.work.cancel_takeover(cid,tid)
+        before = calls.copy()
+        cx.work.advance_takeover(tid,intent.next_try + 1)
+        assert before == calls and tid not in cx.work.waiting
+        assert cx.db.thread(tid)['owner'] == 'desktop'
+    finally:
+        cx.shutdown()
+        d.store.close()

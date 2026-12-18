@@ -18,6 +18,7 @@ codex_desktop.py
 codex_events.py
 codex_journal.py
 codex_mcp.py
+codex_release.py
 codex_workspace.py
 desktop/brand.rc
 desktop/frame.cpp

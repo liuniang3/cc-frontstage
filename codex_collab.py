@@ -15,6 +15,7 @@ from codex_app_server import Disconnected
 from codex_desktop import desktop_index, desktop_title, open_desktop, watch_directory, DesktopPresence
 from codex_events import desktop_snapshot, ident, locate, tail, tidy, LABELS, SENSITIVE
 from codex_journal import Journal, policy
+from codex_release import ReleaseSettings
 from codex_workspace import Workspace, options
 from engine import Problem
 
@@ -57,6 +58,7 @@ class Collaboration:
         self.holds = {}
         self.pending_state = {}
         self.presence = DesktopPresence()
+        self.release_settings = ReleaseSettings(self.home, desk.store)
         self.work = workspace(self)
 
     def bind(self, port):
@@ -306,11 +308,15 @@ class Collaboration:
         if op == 'handoff':
             return self.work.handoff(tid)
         if op == 'takeover':
-            self.work.acquire(tid)
+            waiting = self.work.request_takeover(cid, tid)
+            return {**self.panel(cid), 'offerReleaseSettings': waiting and self.release_settings.offer()}
+        if op == 'canceltakeover':
+            self.work.cancel_takeover(cid, tid)
             return self.panel(cid)
         if op == 'open':
             return open_desktop(tid)
         if op == 'unlink':
+            self.work.cancel_takeover(cid, tid)
             with self.lock(cid), self.db.lock, self.db.db:
                 self.db.db.execute('delete from cx_links where chat=? and thread=?', (cid, tid))
                 self.db.db.execute("update cx_actions set state='dismissed' where chat=? and thread=? and state in ('queued','confirm')", (cid, tid))

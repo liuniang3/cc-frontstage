@@ -55,7 +55,7 @@ $ProgressPreference = "SilentlyContinue"
 $env:PSModulePath = Join-Path $PSHOME "Modules"
 Import-Module (Join-Path $PSHOME "Modules/Microsoft.PowerShell.Security/Microsoft.PowerShell.Security.psd1") -ErrorAction Stop
 Get-ChildItem -LiteralPath $env:CCFRONTSTAGE_SIGNATURE_ROOT -Directory |
- Sort-Object LastWriteTimeUtc -Descending | ForEach-Object {
+ Sort-Object CreationTimeUtc, LastWriteTimeUtc -Descending | ForEach-Object {
   $file = Join-Path $_.FullName 'codex.exe'
   if (Test-Path -LiteralPath $file -PathType Leaf) {
    $s = Get-AuthenticodeSignature -LiteralPath $file
@@ -124,9 +124,10 @@ def child_environment(home):
 
 
 class AppServer:
-    def __init__(self, home, workspace, on_message, on_exit, *, resolve=find_cli):
+    def __init__(self, home, workspace, on_message, on_exit, *, resolve=find_cli, unload_delay=0):
         self.home, self.workspace = Path(home).absolute(), workspace
         self.on_message, self.on_exit, self.resolve = on_message, on_exit, resolve
+        self.unload_delay = unload_delay
         self.guard = threading.RLock()
         self.launch = threading.Lock()
         self.writer = threading.Lock()
@@ -150,7 +151,9 @@ class AppServer:
                 raise Problem(self.problem, 503)
             try:
                 cli = self.cli = self.resolve()
-                cmd = [*cli.command, 'app-server', '--stdio', '-c', 'thread_unload_delay_secs=0']
+                cmd = [*cli.command, 'app-server', '--stdio']
+                if self.unload_delay is not None:
+                    cmd += ['-c', f'thread_unload_delay_secs={self.unload_delay}']
                 env = child_environment(self.home)
                 proc = subprocess.Popen(cmd, cwd=self.workspace, env=env,
                                         stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,

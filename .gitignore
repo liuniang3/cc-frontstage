@@ -181,6 +181,7 @@ __pycache__/
 !/codex_events.py
 !/codex_journal.py
 !/codex_mcp.py
+!/codex_release.py
 !/ui/CodexPanel.jsx
 !/ui/CodexTimeline.jsx
 !/ui/codex-panel.css

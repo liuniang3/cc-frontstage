@@ -1,4 +1,4 @@
-import { CodexPanel } from "./CodexPanel.jsx";
+import { CodexPanel, CodexReleaseSetting } from "./CodexPanel.jsx";
 import React, { createContext, useContext, useEffect, useLayoutEffect, useRef, useState, useCallback } from "react";
 import { createRoot } from "react-dom/client";
 import {
@@ -1939,6 +1939,7 @@ function App() {
             <span>当前路由</span>
             <b>{health?.route || "检测中"}</b>
           </div>
+          <CodexReleaseSetting api={api} notify={notify}/>
           <div className={"notePanel " + (health?.ready ? "good" : "")}>
             <ShieldCheck size={18} />
             <span>

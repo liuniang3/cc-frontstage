@@ -155,8 +155,34 @@ def test_browser_questions_and_handoff_states(tmp_path, monkeypatch):
                 links['links'][0]['ownership']='desktop'
                 shots(pg,panel.get_by_text('已交给 Codex 桌面端，工作台只读跟踪。'),'双Agent-桌面接手')
                 expect(composer).to_have_value('交接时保留的草稿')
-                links['links'][0]['problem']='Codex 桌面端仍在使用这个会话 · 只读。'
-                shots(pg,panel.get_by_text('切走聊天不一定会释放',exact=False),'双Agent-交还冲突')
+                links['links'][0]['takeover']='releasing'
+                shots(pg,panel.get_by_text('正在等待 Codex 桌面端释放',exact=False),'双Agent-交还冲突')
+                expect(btn(panel,'取消等待')).to_be_enabled()
+                def cancel_wait(route):
+                    links['links'][0]['takeover']=''
+                    route.fulfill(json=links)
+                pg.route('**/codex/canceltakeover',cancel_wait)
+                btn(panel,'取消等待').click()
+                expect(btn(panel,'尝试交还给 Claude')).to_be_enabled()
+                config = fx.home / 'config.toml'
+                original = config.read_bytes()
+                pg.route('**/codex/takeover',lambda route: route.fulfill(json={**links,'offerReleaseSettings':True}))
+                btn(panel,'尝试交还给 Claude').click()
+                dlg = pg.get_by_role('dialog',name='让 Codex 桌面端更快释放会话')
+                expect(dlg).to_contain_text('请手动重启')
+                assert config.read_bytes() == original
+                btn(dlg,'确认启用').click()
+                expect(dlg).not_to_be_visible()
+                newline = b'\r\n' if b'\r\n' in original else b'\n'
+                assert config.read_bytes() == b'thread_unload_delay_secs = 5' + newline + original
+                btn(pg,'连接与设置').click()
+                btn(pg,'撤销释放设置').click()
+                expect(pg.get_by_text('已恢复原设置',exact=False)).to_be_visible()
+                assert config.read_bytes() == original
+                pg.keyboard.press('Escape')
+                links['links'][0]['takeover']=''
+                links['links'][0]['problem']='等待超时：Codex 仍持有写入权。'
+                expect(panel.get_by_text('等待超时',exact=False)).to_be_visible()
                 expect(btn(panel,'尝试交还给 Claude')).to_be_enabled()
                 assert not errors
                 br.close()

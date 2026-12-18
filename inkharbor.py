@@ -133,6 +133,12 @@ class Handler(BaseHTTPRequestHandler):
                 raise Problem("此操作须从工作台发起。", 403)
             self.server.touched = time.monotonic()
             d = self.server.desk
+            if p == '/api/codex/release-settings':
+                if method == 'GET':
+                    return self.reply(200, d.codex.release_settings.info())
+                if method == 'POST':
+                    body = self.body()
+                    return self.reply(200, d.codex.release_settings.change(body.get('action'), body.get('confirm')))
             cx = re.fullmatch("/api/chats/" + UUID + "/codex/([a-z]+)", p)
             if cx and (method == "POST" or (method == "GET" and cx[2] == "state")):
                 return self.reply(200, d.codex.ui(cx[1], cx[2], self.body() if method == "POST" else {}))

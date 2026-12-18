@@ -2,7 +2,9 @@
 
 import json
 import threading
+import time
 from collections import defaultdict
+from dataclasses import dataclass
 from pathlib import Path
 
 from codex_app_events import (COMMAND, FILE, QUESTION, diff_event, event, item_event,
@@ -10,6 +12,7 @@ from codex_app_events import (COMMAND, FILE, QUESTION, diff_event, event, item_e
 from codex_app_server import AppServer, Disconnected, RpcError
 from codex_desktop import open_desktop
 from codex_events import locate, tidy, SENSITIVE
+from codex_release import DELAY
 from engine import Problem
 
 SANDBOXES = ('read-only', 'workspace-write', 'danger-full-access')
@@ -17,6 +20,20 @@ POLICIES = ('untrusted', 'on-request', 'never')
 SETTINGS = ('model', 'effort', 'sandbox', 'approval', 'mode')
 FULL = '首次使用完全访问，请先在工作区确认。'
 BUSY = 'Codex 桌面端仍在使用这个会话 · 只读。'
+RELEASE_TIMEOUT = DELAY + 15
+DESKTOP_WORKING = ('running', 'waiting', 'stalled')
+
+
+@dataclass
+class Takeover:
+    chat: str
+    state: str = 'releasing'
+    deadline: float | None = None
+    next_try: float = 0
+
+
+class TakeoverCancelled(Exception):
+    pass
 
 
 def options(data):
@@ -51,6 +68,7 @@ class Workspace:
         self.sessions = {}
         self.closed = {}
         self.taking = {}                 # stop writes immediately; drain the current turn
+        self.waiting = {}                # desktop -> workbench, pending user intent
         self.errors = {}
         self.needs_full = set()
         self.questions = {}
@@ -92,6 +110,8 @@ class Workspace:
                                     ('workbench' if live and live['ready'] else 'restoring')
                                     if row['owner'] == 'workbench' else 'desktop')
                 row['problem'] = self.errors.get(tid, '')
+                pending = self.waiting.get(tid)
+                row['takeover'] = pending.state if pending else ''
                 row['requiresFullAccess'] = tid in self.needs_full
                 row['settingsPending'] = bool(live and row['options'] != live['options'])
                 if live and live['turn']:
@@ -140,7 +160,7 @@ class Workspace:
         with self.changed:
             self.needs_full.clear()
 
-    def session(self, tid, gen, result, opts):
+    def session(self, tid, gen, result, opts, *, claim=True):
         def safe(t):
             return tidy(t, 500)
         t = result['thread']
@@ -152,7 +172,7 @@ class Workspace:
                 'turn': prev.get('turn', ''), 'finished': prev.get('finished', set()),
                 'items': prev.get('items', {})}
         self.db.update_thread(tid, model=safe(result.get('model')), effort=safe(result.get('reasoningEffort')),
-                              project=safe(t.get('cwd') or result.get('cwd')), owner='workbench')
+                              project=safe(t.get('cwd') or result.get('cwd')), **({'owner': 'workbench'} if claim else {}))
 
     def create(self, cid, args):
         opts = options(args)
@@ -216,7 +236,7 @@ class Workspace:
                 events.append(end)
             self.db.record(tid, events, baseline=not anchor and previous_owner == 'desktop')
 
-    def acquire(self, tid, *, recover=False):
+    def acquire(self, tid, *, recover=False, intent=None):
         with self.gates[tid]:
             row = self.db.thread(tid)
             opts = json.loads(row['options'])
@@ -225,12 +245,16 @@ class Workspace:
                 if live and live['ready'] and self.app.online():
                     return live['gen']
             gen = self.app.ensure()
+            subscribed = False
             try:
                 result = self.app.call(gen, 'thread/resume', {'threadId': tid, 'excludeTurns': True, **({'cwd': row['project']} if row['project'] else {}), **overrides(opts)})
-                self.session(tid, gen, result, opts)
+                self.session(tid, gen, result, opts, claim=False)
+                subscribed = True
                 self.history(tid, gen, row['owner'], recovering=recover)
-            except RpcError as exc:
-                if exc.writer:
+            except (Problem, OSError) as exc:
+                if subscribed and row['owner'] == 'desktop':
+                    self.unload(tid, gen)
+                if isinstance(exc, RpcError) and exc.writer:
                     self.db.update_thread(tid, owner='desktop')
                 with self.changed:
                     self.errors[tid] = str(exc)
@@ -239,13 +263,95 @@ class Workspace:
                 live = self.sessions.get(tid)
                 if not live or live['gen'] != gen or not self.app.online():
                     raise Disconnected()
-                live['ready'] = True
-                self.errors.pop(tid, None)
+                cancelled = intent is not None and (self.waiting.get(tid) is not intent or self.cx.stop.is_set())
+                if not cancelled:
+                    self.db.update_thread(tid, owner='workbench')
+                    live['ready'] = True
+                    self.errors.pop(tid, None)
+                    if intent is not None:
+                        self.waiting.pop(tid, None)
+            if cancelled:
+                self.unload(tid, gen)
+                raise TakeoverCancelled()
             try:
                 self.check_full(tid, live['effective'])
             except Problem:
                 pass
             return gen
+
+    def desktop_active(self, tid):
+        row = self.db.thread(tid)
+        if row['owner'] != 'desktop':
+            return False
+        self.cx.refresh(row)
+        # App Server's thread/read in a different process can report a live
+        # foreign turn as interrupted. Follow the actual desktop journal; the
+        # native writer lock remains the final authority in all races.
+        return self.db.thread(tid)['state'] in DESKTOP_WORKING
+
+    def request_takeover(self, cid, tid):
+        with self.gates[tid]:
+            with self.changed:
+                if tid in self.waiting:
+                    return False
+            active = self.desktop_active(tid)
+            if not active:
+                try:
+                    self.acquire(tid)
+                    return False
+                except RpcError as exc:
+                    if not exc.writer:
+                        raise
+            with self.changed:
+                now = time.monotonic()
+                self.waiting[tid] = Takeover(cid, 'active' if active else 'releasing',
+                                             None if active else now + RELEASE_TIMEOUT, now + 1)
+                self.errors.pop(tid, None)
+        return True
+
+    def cancel_takeover(self, cid, tid):
+        with self.changed:
+            if (intent := self.waiting.get(tid)) and intent.chat == cid:
+                self.waiting.pop(tid)
+                self.errors.pop(tid, None)
+
+    def advance_takeover(self, tid, now):
+        with self.gates[tid]:
+            with self.changed:
+                intent = self.waiting.get(tid)
+                if not intent or now < intent.next_try:
+                    return
+                intent.next_try = now + 1
+            try:
+                if not self.db.enabled(intent.chat):
+                    self.cancel_takeover(intent.chat, tid)
+                    return
+                self.db.linked(intent.chat, tid)
+                active = self.desktop_active(tid)
+                with self.changed:
+                    if self.waiting.get(tid) is not intent:
+                        return
+                    if active:
+                        intent.state, intent.deadline = 'active', None
+                        return
+                    intent.state = 'releasing'
+                    if intent.deadline is None:
+                        intent.deadline = now + RELEASE_TIMEOUT
+                self.acquire(tid, intent=intent)
+            except TakeoverCancelled:
+                return
+            except (Problem, OSError) as exc:
+                with self.changed:
+                    if self.waiting.get(tid) is not intent:
+                        return
+                    if isinstance(exc, RpcError) and exc.writer:
+                        self.errors.pop(tid, None)
+                        if now < intent.deadline:
+                            return
+                        self.errors[tid] = '等待超时：Codex 仍持有写入权。请在桌面端切走此会话；如果刚设置了释放延迟，请先手动重启 Codex，再试一次。'
+                    else:
+                        self.errors[tid] = str(exc) if isinstance(exc, Problem) else '无法读取 Codex 会话状态。'
+                    self.waiting.pop(tid, None)
 
     def unload(self, tid, gen):
         with self.changed:
@@ -308,13 +414,20 @@ class Workspace:
             try:
                 with self.changed:
                     waiting = tid in self.taking
+                    acquiring = tid in self.waiting
                 if waiting:
                     self.advance_handoff(tid)
+                elif acquiring:
+                    self.advance_takeover(tid, time.monotonic())
                 elif row['owner'] == 'workbench' and not self.loaded(tid):
                     self.acquire(tid, recover=True)
             except (Problem, OSError) as exc:
                 with self.changed:
                     self.errors[tid] = str(exc) if isinstance(exc, Problem) else '无法读取 Codex 会话。'
+        with self.changed:
+            orphans = self.waiting.keys() - {row['id'] for row in tracks}
+        for tid in orphans:
+            self.advance_takeover(tid, time.monotonic())
 
     def busy(self):
         with self.changed:
