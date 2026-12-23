@@ -859,6 +859,7 @@ def test_image_lightbox_and_sent_thumbnails_survive_restart(lab):
         pg, errors = window(br, lab)
         btn(pg, "图片区验收").click()
         box = pg.get_by_role("textbox", name="消息", exact=True)
+        expect(box).to_be_enabled()  # Wait for the selected chat before dispatching a synthetic paste.
         box.evaluate('''(el, b64) => {
           const type = 'image/png', bytes = Uint8Array.from(atob(b64), c => c.charCodeAt(0));
           const clipboardData = new DataTransfer(); clipboardData.items.add(new File([bytes], '粘贴 图.png', {type}));

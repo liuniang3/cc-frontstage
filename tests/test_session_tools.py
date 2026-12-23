@@ -744,6 +744,63 @@ def test_terminal_restart_retains_native_draft_and_uses_launch_options(lab):
     lab.api(path + "/close", "POST", {})
 
 
+def test_terminal_draft_erasure_during_continuous_repaints(monkeypatch):
+    from native_console import Console
+
+    now = 10.0
+    monkeypatch.setattr("native_console.time.monotonic", lambda: now)
+    term = Console.__new__(Console)
+    term.bracketed, term.picker = True, False
+    term.view = {"inputReady": True}
+    term.clear_draft()
+
+    def key(text):
+        term.last_use = now
+        term.track_editor_input(text)
+
+    logo = "\x1b[H\r\x1b[2C\x1b[1B\x1b[38;2;215;119;87m▐▛███▜▌\x1b[39m\x1b[24;1H\x1b[22;3H"
+    key("甲乙")
+    key("\x7f")
+    assert term.manual_edit
+    term.observe_erasure(logo)
+    key("\x7f")
+    assert not term.manual_edit   # no PTY quiet interval or redraw needed
+    key("one two")
+    key("\x15")
+    assert not term.manual_edit
+
+    key("\x1b[A")
+    key("\x1b[D")
+    key("\x15")
+    term.observe_erasure("\x1b[H\x1b[7m7\x1b[27m\x1b[K" + logo)
+    assert term.manual_edit
+    key("\x1b[3~")
+    for _ in range(8):
+        now += .05
+        term.observe_erasure(logo * 40)
+    assert term.manual_edit
+    # The empty editor redraw arrives split during a burst of unrelated
+    # repaints, including a later inverse-video cursor from another region.
+    term.observe_erasure(logo + "\x1b[H\r\x1b[2C\x1b[21B\x1b[")
+    now += .02
+    term.observe_erasure("7m \x1b[27m\x1b[K\r\x1b[18C\x1b[2B · ? for")
+    now += .02
+    term.observe_erasure(" shortcuts · ← for agents" + logo * 60 + "\x1b[7m ")
+    assert not term.manual_edit
+
+    key("\x1b[A")
+    key("\x1b[3~")
+    term.observe_erasure("\x1b[7m \x1b[27m? for shortcuts")  # literal draft text
+    assert term.manual_edit
+    term.observe_erasure("\x1b[7m \x1b[27m\x1b[K" + logo * 50)
+    assert term.manual_edit  # a blank cursor without the footer proves nothing
+    now += 1.01
+    term.observe_erasure("\x1b[7m \x1b[27m\x1b[K · ? for shortcuts")
+    assert term.manual_edit
+    key("\x03")
+    assert not term.manual_edit
+
+
 def test_terminal_editor_erase_unlocks_only_empty_drafts(lab):
     from test_turn_recovery import wait_for
 
@@ -769,6 +826,7 @@ def test_terminal_editor_erase_unlocks_only_empty_drafts(lab):
         return lab.api(chat + "/turn", "POST", {"text":text})
 
     wait_for(lambda: lab.api(term + "/snapshot", "POST", {"after":-1})["inputReady"], 15)
+    # Edit immediately in the welcome screen, before the first model turn.
     input_("甲乙")
     expect_draft(True)
     input_("\x7f")
@@ -779,6 +837,7 @@ def test_terminal_editor_erase_unlocks_only_empty_drafts(lab):
     expect_draft(False)
     send("PINE-27")
     wait_for(lambda: len(lab.api(chat)["messages"]) == 2 and lab.api(endpoint)["status"] == "idle", 15)
+    assert lab.api(chat)["messages"][0]["text"] == "PINE-27"
 
     lab.api(term + "/input", "POST", {"cols":45,"rows":20})
     after_resize = lab.api(term + "/poll", "POST", {"after":0})["rev"]
