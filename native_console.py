@@ -21,6 +21,11 @@ ACTIVE_STATUS = (INPUT_STATUS - {'idle'}) | WAIT_STATUS
 TERMINAL_EXIT_SECONDS = 6
 # Some startup and login pickers appear before Claude writes a registration.
 ANSI = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]")
+TERMINAL_REPORT = re.compile(r"(?:\x1b\[(?:\d+;\d+R|[IO]|[?>]?[\d;]*c))+")
+TERMINAL_MOUSE = re.compile(r"(?:\x1b\[<\d+;\d+;\d+[Mm])+")
+EDITOR_ERASE = re.compile(r"(?:[\x04\x08\x0b\x15\x17\x7f]|\x1b\[3(?:;\d+)?~)+")
+EDITOR_MOVE = re.compile(r"(?:[\x01\x02\x05\x06]|\x1b(?:\[(?:Z|\d*(?:;\d+)?[CDFH]|[1456]~)|O[FH])?)+")
+EDITOR_APPEND = re.compile(r"[ A-Za-z0-9\u4e00-\u9fff]+")
 STARTUP_PICKER = re.compile(r"(?:trust this (?:repository|folder)|is this a project you|"
                     r"select login method|choose how to log in|log in to claude|login method|"
                     r"select (?:a |your )?(?:terminal style|theme))", re.I)
@@ -181,6 +186,10 @@ class Console:
         self.bracketed = False
         self.last_use = self.last_view = time.monotonic()
         self.manual_edit = False
+        self.draft_shape = ""
+        self.erase_at = 0
+        self.erase_redraw = ""
+        self.redrawn_at = 0
         self.retiring = False
         self.restart = False
         self.restart_after = 0
@@ -239,6 +248,8 @@ class Console:
                         while self.size > 524288:
                             _, old = self.buffer.popleft()
                             self.size -= len(old)
+                    if self.erase_at:
+                        self.observe_erasure(data, time.monotonic())
                 if not running and not data:
                     break
                 time.sleep(0.015 if data else 0.045)
@@ -380,7 +391,7 @@ class Console:
             if idle_only and (r["status"] != "idle" or self._active()):
                 raise Problem("Codex 回报等终端空闲后送入。", 409)
             if self.manual_edit:
-                raise Problem("终端里有未发送的草稿，请先处理。", 409)
+                raise Problem("请先处理终端里的草稿。若输入框已空，可在空闲的终端里按一次 Ctrl+C 解除。", 409)
             if not self.bracketed or self.picker or r["status"] not in INPUT_STATUS:
                 raise Problem("请先处理右侧终端的提示。" if r["status"] != "starting" else "终端正在启动。", 409)
             # Bracketed paste preserves the entered Unicode and newlines. A
@@ -393,6 +404,36 @@ class Console:
                 self.last_use = time.monotonic()
                 self.interrupted = True
                 self.pty.write("\x1b")
+
+    def observe_erasure(self, data, now):
+        if now - self.erase_at > 1 or self.picker or not self.bracketed:
+            self.erase_at = 0
+            self.erase_redraw = ""
+            return
+        if data:
+            self.erase_redraw = (self.erase_redraw + data)[-2048:]
+            self.redrawn_at = now
+            return
+        if now - max(self.erase_at, self.redrawn_at) < .12:
+            return
+        # Claude restores this editor hint when the draft is empty.
+        # The blank inverse-video cursor by itself also occurs at the end of
+        # a nonempty draft. Require the footer from the same redraw.
+        _, cursor, after = self.erase_redraw.rpartition("\x1b[7m")
+        repaint = ANSI.sub(lambda m: " " if m[0].endswith("G") else "", after[1:])
+        empty = cursor and after.startswith(" ") and re.match(
+            r"^\s*(?:─+\s+[^\r\n?]*?)?(?:·\s*)?\?\s+for\s+shortcuts\b", repaint
+        )
+        # ConPTY can coalesce typing followed immediately by erase into a
+        # no-op redraw. Use the count only for simple end-of-line editing.
+        if empty or not cursor and self.draft_shape == "":
+            self.clear_draft()
+
+    def clear_draft(self):
+        self.manual_edit = False
+        self.draft_shape = ""
+        self.erase_at = 0
+        self.erase_redraw = ""
 
     def poll(self, after):
         with self.lock:
@@ -425,16 +466,50 @@ class Console:
             ):
                 text = data["text"]
                 # xterm terminal reports are not keystrokes or drafts.
-                if not re.fullmatch(r"(?:\x1b\[(?:\d+;\d+R|[IO]|[?>]?[\d;]*c))+", text):
+                if TERMINAL_MOUSE.fullmatch(text):
+                    # Mouse clicks can move the cursor within the native line.
+                    if self.manual_edit:
+                        self.draft_shape = None
+                        self.erase_at = 0
+                        self.erase_redraw = ""
+                elif not TERMINAL_REPORT.fullmatch(text):
                     self.last_use = time.monotonic()
-                    if text in ("\r", "\x03") and (self.manual_edit or self.view['inputReady']):
-                        self.manual_edit = False
-                        self.submitted_at = self.last_use
-                    elif self.view['inputReady'] and (text.isprintable() or text in ("\t", "\x1b[A") or "\x1b[200~" in text):
-                        self.manual_edit = True
+                    self.track_editor_input(text)
                 self.pty.write(text)
             elif set(data) == {"cols", "rows"}:
                 self.pty.set_size(*dimensions(data))
                 self.dims = dict(data)
             else:
                 raise Problem("终端输入无效。")
+
+    def track_editor_input(self, text):
+        self.erase_at = 0
+        self.erase_redraw = ""
+        if not (self.view["inputReady"] and self.bracketed and not self.picker):
+            return
+        if text in ("\r", "\x03"):
+            self.clear_draft()
+            self.submitted_at = self.last_use
+        elif EDITOR_ERASE.fullmatch(text):
+            if self.manual_edit:
+                self.erase_at = self.last_use
+                if self.draft_shape is not None:
+                    if all(c in "\x08\x7f" for c in text):
+                        self.draft_shape = self.draft_shape[:-len(text)]
+                    elif text == "\x15":
+                        self.draft_shape = ""
+                    elif text == "\x17":
+                        self.draft_shape = self.draft_shape.rstrip().rstrip("x")
+                    else:
+                        self.draft_shape = None
+        elif EDITOR_APPEND.fullmatch(text) and self.draft_shape is not None:
+            self.manual_edit = True
+            self.draft_shape += re.sub(r"[^ ]", "x", text)
+        elif not EDITOR_MOVE.fullmatch(text):
+            # History, completion and editing shortcuts can put text back
+            # without a printable keystroke. Unknown keys leave protection on.
+            self.manual_edit, self.draft_shape = True, None
+            if text in ("\x1b[B", "\x0e"):  # Down / next history can restore an empty draft.
+                self.erase_at = self.last_use
+        elif self.manual_edit:
+            self.draft_shape = None

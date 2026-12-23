@@ -812,7 +812,7 @@ function App() {
           if (ctl.signal.aborted) break;
           const changed = rev !== r.rev;
           rev = r.rev;
-          if (changed) setTerminalView({ lease: terminalLease, status: r.status, sessionChanged: r.sessionChanged, background: r.background, inputReady: r.inputReady, pendingOptions: r.pendingOptions });
+          if (changed) setTerminalView({ lease: terminalLease, status: r.status, sessionChanged: r.sessionChanged, background: r.background, inputReady: r.inputReady, pendingOptions: r.pendingOptions, manualDraft: r.manualDraft });
           if (r.messages.length) {
             D(old => {
               if (old?.id !== cid || old.terminalLease !== terminalLease) return old;

@@ -220,6 +220,7 @@ export function NativeTerminal({ api, detail, health, options, beforeStart, chan
       {lease ? (
         <>
           <div ref={host} className="nativeScreen" />
+          {status?.manualDraft && <small>请先处理终端草稿。若输入框已空，可按一次 Ctrl+C 解除。</small>}
           {status?.sessionChanged && <small role="status">终端已切换原生会话；此聊天不再接收新会话内容。</small>}
           {!!status?.background && kind === "owned" && <small>结束本机终端会停止其中的后台工作；外部后台会话不受影响。</small>}
           <button

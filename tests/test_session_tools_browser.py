@@ -107,6 +107,13 @@ def test_default_idle_terminal_retires_and_resumes_same_native_session(tmp_path,
         first = desk.conversation_turn(cid, {'text':'PINE-27 记住上下文'})['terminal']
         original = desk.terminal_lease(cid,first)
         wait_for(lambda: desk.detail(cid)['messages'] and desk.detail(cid)['messages'][-1]['state']=='done', 15)
+        original.input({'text':'a'})
+        assert desk.has_activity() and original.manual_edit
+        original.input({'text':'\x7f'})
+        try:
+            wait_for(lambda: not original.manual_edit, 5)
+        except AssertionError:
+            raise AssertionError(repr(original.poll(0)["data"][-1800:])) from None
         wait_for(lambda: not desk.has_activity(), 5)
         allow_update(desk)
         assert original.closed.wait(10)

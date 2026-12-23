@@ -731,7 +731,7 @@ def test_terminal_restart_retains_native_draft_and_uses_launch_options(lab):
     wait_for(lambda: send("snapshot", {"after":-1})["pendingOptions"], 4)
     assert lab.api(endpoint)["lease"] == first
     assert lab.api(chat + "/turn", "POST", {"text":"RECALL_MARKER"})["awaitingRestart"]
-    send("input", {"text":"\x03"})
+    send("input", {"text":"\x15"})
     second = wait_for(lambda: (lease := lab.api(endpoint).get("lease")) and lease != first and lease, 15)
     path = f"{endpoint}/{second}"
     wait_for(lambda: lab.api(path + "/snapshot", "POST", {"after":-1})["inputReady"], 15)
@@ -742,6 +742,68 @@ def test_terminal_restart_retains_native_draft_and_uses_launch_options(lab):
     assert lab.api(chat + "/identity")["id"] == native
     assert "manual native draft" not in fresh["prompt"] and settings.read_bytes() == original
     lab.api(path + "/close", "POST", {})
+
+
+def test_terminal_editor_erase_unlocks_only_empty_drafts(lab):
+    from test_turn_recovery import wait_for
+
+    cwd = lab.data / "workspace"
+    (lab.cfg / ".claude.json").write_text(json.dumps({"hasCompletedOnboarding": True,
+        "projects": {cwd.as_posix(): {"hasTrustDialogAccepted": True}}}), "utf-8")
+    cid = new(lab, "终端草稿编辑")
+    chat = f"chats/{cid}"
+    endpoint = chat + "/terminal"
+    lease = lab.api(endpoint, "POST", {})["lease"]
+    term = f"{endpoint}/{lease}"
+
+    def input_(key):
+        lab.api(term + "/input", "POST", {"text":key})
+
+    def expect_draft(present):
+        try:
+            wait_for(lambda: (cid in lab.api("runs")["terminalActiveChats"]) == present, 6)
+        except AssertionError:
+            raise AssertionError(repr(lab.api(term + "/poll","POST",{"after":0})["data"][-1800:])) from None
+
+    def send(text):
+        return lab.api(chat + "/turn", "POST", {"text":text})
+
+    wait_for(lambda: lab.api(term + "/snapshot", "POST", {"after":-1})["inputReady"], 15)
+    input_("甲乙")
+    expect_draft(True)
+    input_("\x7f")
+    expect_draft(True)
+    reject(409, lambda: send("MUST_NOT_REACH_CLI"))
+    assert not lab.mock.calls and not lab.api(chat)["messages"]
+    input_("\x7f")
+    expect_draft(False)
+    send("PINE-27")
+    wait_for(lambda: len(lab.api(chat)["messages"]) == 2 and lab.api(endpoint)["status"] == "idle", 15)
+
+    lab.api(term + "/input", "POST", {"cols":45,"rows":20})
+    after_resize = lab.api(term + "/poll", "POST", {"after":0})["rev"]
+    input_("one two")
+    wait_for(lambda: "one" in lab.api(term+"/poll", "POST", {"after":after_resize})["data"], 4)
+    expect_draft(True)
+    input_("\x17")
+    reject(409, lambda: send("MUST_NOT_REACH_CLI"))
+    input_("\x15")
+    expect_draft(False)
+
+    before_history = lab.api(term + "/poll", "POST", {"after":0})["rev"]
+    input_("\x1b[A")  # Recall PINE-27.
+    wait_for(lambda: "History 1/1" in lab.api(term+"/poll", "POST", {"after":before_history})["data"], 4)
+    expect_draft(True)
+    reject(409, lambda: send("MUST_NOT_REACH_CLI"))
+    input_("\x1b[D")
+    input_("\x15")     # Kill only the prefix, leaving the final digit.
+    reject(409, lambda: send("MUST_NOT_REACH_CLI"))
+    input_("\x1b[3~")  # Forward Delete removes the final digit.
+    expect_draft(False)
+    assert lab.api(endpoint)["lease"] == lease
+    assert not any("MUST_NOT_REACH_CLI" in c["prompt"] for c in lab.mock.calls)
+    assert lab.api("quit", "POST", {})["ok"]
+    assert lab.proc.wait(timeout=9) == 0
 
 
 def test_parallel_terminal_shutdown_waits_for_all_idle_writers():

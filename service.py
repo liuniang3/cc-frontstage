@@ -584,6 +584,7 @@ class Desk:
         changes = self.store.save_terminal(t.chat, t.native, t.route, turns) if turns else ()
         if changes: self.codex.decorate(t.chat,changes)
         t.update_view(changes, status=status, sessionChanged=switched, pendingOptions=t.restart,
+                      manualDraft=t.manual_edit and status == 'idle',
                       inputReady=not switched and not t.retiring and t.bracketed and status in INPUT_STATUS,
                       background=t.journal.background_count, done=closing)
         active = not closing and t.active()
