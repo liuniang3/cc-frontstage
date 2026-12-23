@@ -478,9 +478,9 @@ class Collaboration:
             if owner is d.terminals.get(cid):
                 return (
                     "terminal"
-                    if owner.view.get("status") == "idle"
-                    and owner.bracketed
+                    if owner.view.get("status") == "idle" and owner.view.get("inputReady")
                     and not owner.finished
+                    and not owner.retiring
                     else "busy"
                 )
             if (
@@ -522,7 +522,7 @@ class Collaboration:
                     )
             else:
                 chat = self.desk.store.chat(cid)
-                self.desk._submit(
+                self.desk.conversation_turn(
                     cid,
                     {
                         "text": batch["body"],

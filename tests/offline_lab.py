@@ -97,6 +97,13 @@ class Mock(BaseHTTPRequestHandler):
                     },
                 },
             )
+        if "MOCK_403" in last:
+            blocked = "MOCK_403_CLIENT" in last
+            return self.sendjson(403, {"type":"error", "error": {
+                "type":"permission_error",
+                "code":"claude_client_not_allowed" if blocked else "permission_denied",
+                "message":"This group only allows authorized Claude Code clients." if blocked else "This provider forbids that model.",
+            }})
         finalize_retry = "RETRY_FINAL_QA" in prior_input
         if "RETRY_TRANSIENT_QA" in last or finalize_retry:
             transient = not finalize_retry
@@ -337,6 +344,13 @@ class Mock(BaseHTTPRequestHandler):
             "cache_read_input_tokens": 0,
             "cache_creation_input_tokens": 0,
         }
+        rate_probe = getattr(self.server, 'rate_probe', None) if 'PRICE_PROBE_QA' in last else None
+        output_tokens = 50 if live_meter else 18
+        if rate_probe is not None:
+            usage.update(input_tokens=0)
+            if rate_probe != 'output_tokens':
+                usage[rate_probe] = 1000
+            output_tokens = 1000 if rate_probe == 'output_tokens' else 0
         if live_meter:
             usage.update(input_tokens=30000, cache_read_input_tokens=90000, cache_creation_input_tokens=10000,
                          cache_creation={"ephemeral_1h_input_tokens": 4000, "ephemeral_5m_input_tokens": 6000})
@@ -357,7 +371,7 @@ class Mock(BaseHTTPRequestHandler):
                     **msg,
                     "content": [{"type": "text", "text": txt}],
                     "stop_reason": "end_turn",
-                    "usage": {**usage, "output_tokens": 18},
+                    "usage": {**usage, "output_tokens": output_tokens},
                 },
             )
         self.send_response(200)
@@ -440,7 +454,7 @@ class Mock(BaseHTTPRequestHandler):
                     "stop_reason": "tool_use" if project_tool else "end_turn",
                     "stop_sequence": None,
                 },
-                usage={"output_tokens": 50 if live_meter else 18},
+                usage={"output_tokens": output_tokens},
             )
             emit("message_stop")
         except (BrokenPipeError, ConnectionError, OSError):
@@ -459,7 +473,7 @@ class Mock(BaseHTTPRequestHandler):
 
 
 class Lab:
-    def __init__(self, root, exe=None, *, retries=0):
+    def __init__(self, root, exe=None, *, retries=0, conversation='print'):
         self.root = pathlib.Path(root)
         # Keep native project discovery inside the synthetic checkout, even under a real user's TEMP.
         subprocess.run(["git", "init", "-q", str(self.root)], check=True, stdin=subprocess.DEVNULL)
@@ -550,6 +564,8 @@ class Lab:
             }
         )
         self.start()
+        if conversation != 'terminal':
+            self.api('preferences', 'PATCH', {'conversationMode':conversation})
 
     def setroute(self, good):
         (self.cfg / "settings.json").write_text(

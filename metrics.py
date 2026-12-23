@@ -192,9 +192,10 @@ def historical_reply_costs(rows):
 
 
 # USD per million for the standard token tiers reported by the official CLI.
-# Bases verified offline against Claude Code 2.1.337's result with one usage
-# field at a time. An unknown model or special tariff is not priced as an alias.
+# Bases verified offline against official CLI results with one usage field at
+# a time. An unknown model or special tariff is not priced as an alias.
 PRICES = {
+    "claude-opus-5-6": (4, 20, .2), "claude-sonnet-5-6": (2, 10, .1),
     "claude-opus-5-5": (4, 20, .2), "claude-sonnet-5-5": (2, 10, .1),
     "claude-haiku-5-5": (.1, .5, .01), "claude-fable-5-2": (8, 40, .2),
     "claude-opus-4-7": (5, 25, .5), "claude-opus-4-6": (5, 25, .5),

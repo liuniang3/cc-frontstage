@@ -409,7 +409,7 @@ def test_terminal_question_native_multiselect_has_no_second_popup(lab, monkeypat
             def raw_has_text(text):
                 return text in re.sub(r"\x1b\[[0-?]*[ -/]*[@-~]", "", post("poll",{"after":0})["data"]).replace(" ", "")
             wait_for(lambda: raw_has_text("Selectseveral?"),18)
-            expect(btn(pg,"Claude Code 等待操作 · 去原生终端处理")).to_be_visible(timeout=12000)
+            expect(btn(pg,"终端在等你确认 · 去原生终端处理")).to_be_visible(timeout=12000)
             expect(pg.get_by_role("dialog", name="Claude Code 有问题想确认")).to_have_count(0)
             assert not lab.api("runs")["runs"]
             for key in ("\x1b[B", "\r", "\x1b[A", "\r", "\t"):

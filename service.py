@@ -35,7 +35,7 @@ from native_models import model_catalogue, session_context
 from metrics import CostLedger, historical_reply_costs, model_id, totals
 from image_preview import ImageVault, project_image
 from native_history import confirmed_turn, discover, restore_question_receipts, saved_cost_state, stamp
-from native_console import Console, INPUT_STATUS, native_status, attach_target, registration
+from native_console import ACTIVE_STATUS, Console, INPUT_STATUS, WAIT_STATUS, native_status, attach_target, registration
 from terminal_journal import AgentJournals, TerminalJournal
 from quota import Quota
 from folders import local_folder, choose_folder
@@ -48,6 +48,9 @@ from output_files import OPEN_TYPES, OutputTracker, checked_file, reveal_file, s
 # A streaming input connection belongs to the CLI for the life of its work.
 # Retire a genuinely idle worker with EOF, not a process kill.
 PRINT_IDLE_SECONDS = 3
+TERMINAL_IDLE_SECONDS = 300
+TERMINAL_IDLE_POOL = 4
+TERMINAL_VIEW_GRACE = 30
 
 
 class Job:
@@ -372,6 +375,7 @@ class Desk:
             if self.closing:
                 return {"rev": rev, "codexPending": {}, "codexFocus": {}, "runs": [], "terminalChats": []}
             return {"rev": rev, "codexPending":self.codex.pending_counts(), "codexFocus":{r["chat"]:r["focus"] for r in self.codex.db.get("select chat,focus from cx_chats where enabled and focus>0")}, "runs": [j.index() for j in self.active.values()],
+                    "terminalRunningChats": [t.chat for t in self.terminals.values() if not t.released and not t.view['sessionChanged'] and t.view['status'] in ACTIVE_STATUS],
                     "terminalChats": [t.chat for t in self.terminals.values() if not t.released]}
 
     def has_activity(self):
@@ -447,8 +451,10 @@ class Desk:
         return access
 
     def prefs(self, data):
-        if not data or set(data) - {"defaultEffort", "lastProject", "fullAccessConfirmed", "detailsWidth", "defaultAccess"}:
+        if not data or set(data) - {"defaultEffort", "lastProject", "fullAccessConfirmed", "detailsWidth", "defaultAccess", "conversationMode"}:
             raise Problem("设置字段无效。")
+        if "conversationMode" in data and data["conversationMode"] not in ("terminal", "print"):
+            raise Problem("对话方式无效。")
         if "defaultEffort" in data and (
             not isinstance(data["defaultEffort"], str)
             or data["defaultEffort"] not in ("auto", *EFFORTS)
@@ -527,7 +533,7 @@ class Desk:
             if not WIN or not self.cmd:
                 raise Problem("需要 Windows 和 Claude Code。", 412)
             if chat["fork_native"] and not chat["native"]:
-                raise Problem("请先在对话中发送一条消息以建立原生分叉。", 409)
+                raise Problem("请先用「直接调用」发送一条消息以建立原生分叉。", 409)
             ext = native_status(chat["native"])
             if ext and ext["kind"] != "background":
                 raise Problem("同一会话正在外部终端使用。", 409)
@@ -562,6 +568,10 @@ class Desk:
         reg = registration(t.writer_pid)
         switched = bool(reg and reg["native"] != t.native)
         status = reg["status"] if reg and not switched else "idle" if switched else "starting"
+        if status in INPUT_STATUS:
+            t.startup_picker = False
+        if (t.picker or (t.startup_picker and status == 'starting')) and not switched and status not in WAIT_STATUS:
+            status = "waiting"
         if status == "idle" and not switched and (reg["statusAt"] == t.submitted_status
                     and time.monotonic() - t.submitted_at < .75):
             status = "busy"
@@ -570,8 +580,11 @@ class Desk:
         turns = t.journal.poll(status, closing=closing or switched, interrupted=t.interrupted)
         changes = self.store.save_terminal(t.chat, t.native, t.route, turns) if turns else ()
         if changes: self.codex.decorate(t.chat,changes)
+        was_active = not t.view['sessionChanged'] and t.view['status'] in ACTIVE_STATUS
         t.update_view(changes, status=status, sessionChanged=switched, pendingOptions=pending, inputReady=not switched and t.bracketed and status in INPUT_STATUS,
                       background=0 if switched else t.journal.background_count, done=closing)
+        if not closing and was_active != (not switched and status in ACTIVE_STATUS):
+            self.index_changed()
         if changes:
             for _ in range(t.journal.completed):
                 self.on_task_finished()
@@ -579,6 +592,18 @@ class Desk:
     def _watch_terminal(self, t):
         while not t.monitor_end.wait(.2):
             self._terminal_tick(t)
+            if t.view['status'] != 'idle':
+                continue
+            now = time.monotonic()
+            if now - t.last_view < TERMINAL_VIEW_GRACE or now - t.last_use < TERMINAL_VIEW_GRACE:
+                continue
+            with self.lock:
+                hidden_idle = sorted((term.last_use, term.id) for term in self.terminals.values()
+                    if not term.finished and not term.retiring and term.mode != 'attach' and not term.manual_edit and
+                    term.view['status'] == 'idle' and term.view['inputReady'] and not term.view['background'] and
+                    now - max(term.last_view, term.last_use) >= TERMINAL_VIEW_GRACE)
+            overflow = (t.last_use, t.id) in hidden_idle[:max(0, len(hidden_idle) - TERMINAL_IDLE_POOL)]
+            t.try_idle_exit(now, TERMINAL_VIEW_GRACE if overflow else TERMINAL_IDLE_SECONDS, TERMINAL_VIEW_GRACE)
 
     def _terminal_done(self, t):
         with t.finish_lock:
@@ -593,6 +618,7 @@ class Desk:
                 t.staged.clear()
             with self.lock:
                 t.released = True
+                t.closed.set()
                 self.index_changed()
 
     def _stage_terminal(self, t, data):
@@ -616,7 +642,7 @@ class Desk:
         if report is None and self.codex.db.enabled(t.chat):
             self.codex.holds[t.chat]=time.monotonic()+1
             with self.codex.lock(t.chat):
-                if str(data.get('text', '')).strip() and not str(data['text']).lstrip().startswith('/'):
+                if t.view.get('status') == 'idle' and str(data.get('text', '')).strip() and not str(data['text']).lstrip().startswith('/'):
                     report=self.codex.db.prepare(t.chat,cause='user')
                 data={**data,'text':data['text']+'\n\n'+report['body']} if report else data
                 return self._terminal_send(t,data,report,idle_only)
@@ -711,6 +737,8 @@ class Desk:
         )):
             raise Problem("无效的分叉位置。")
         with self.lock:
+            if self.uses_terminal():
+                raise Problem("分叉和编辑重发需先在「连接与设置」选择「直接调用」。", 409)
             if "fork" not in self.features:
                 raise Problem("当前 Claude Code 不支持原生分叉。请更新 CLI。", 412)
             return self.store.fork(cid, data.get("message"))
@@ -739,6 +767,50 @@ class Desk:
         return chat, (
             local_folder(project["path"], bound=True) if project else self.workspace
         )
+
+    def uses_terminal(self):
+        return self.store.preference('conversationMode') != 'print'
+
+    def conversation_turn(self, cid, data, *, report=None):
+        text = data.get('text', '')
+        started = False
+        with self.lock:
+            chat = self.store.chat(cid)
+            owner = self.writer(cid, chat['native'])
+            if isinstance(owner, Job) or (not owner and not self.uses_terminal()):
+                use_print = True
+            else:
+                use_print = False
+                if owner and owner.chat != cid:
+                    raise Problem('此原生会话正在使用。', 409)
+                if not isinstance(text, str) or not (text.strip() or data.get('files')):
+                    raise Problem('请先输入消息或添加材料。')
+                if not owner:
+                    lease = self.start_terminal(cid, {k: data[k] for k in ('model', 'effort', 'access') if k in data})
+                    owner = self.terminals[cid]
+                    started = True
+                    if owner.mode != 'attach':
+                        for key in ('model', 'effort'):
+                            if key in data:
+                                self.store.save_model_option(cid, key, data[key])
+                else:
+                    lease = {'lease': owner.id}
+                with owner.lock:
+                    owner.last_use = time.monotonic()
+        if use_print:
+            return {'run': self._submit(cid, data, report) if report else self.submit(cid, data)}
+        if owner.retiring and owner.closed.wait(2.5):
+            return self.conversation_turn(cid, data, report=report)
+        try:
+            owner.wait_for_input()
+        except Problem:
+            if started and not report and owner.view['status'] in WAIT_STATUS:
+                return {'terminal': lease['lease'], 'awaitingInput': True}
+            raise
+        sent = self.terminal_send(owner, data, report=report, idle_only=bool(report))
+        if chat['archived']:
+            self.store.update_chat(cid, {'archived':False})
+        return {'terminal': lease['lease'], **sent}
 
     def detail(self, cid):
         with self.lock:

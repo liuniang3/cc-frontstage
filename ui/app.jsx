@@ -378,12 +378,14 @@ function App() {
     [sideCollapsed, setSideCollapsed] = useState(() => readSession("inkharbor-dsh-rail", false)),
     [detailsWidth, setDetailsWidth] = useState(() => readSession("inkharbor-details-width", null)),
     [terminalView, setTerminalView] = useState(null),
+    [pendingTerminalTurn, setPendingTerminalTurn] = useState(null),
     [optionNotes, setOptionNotes] = useState({}),
     [runView, setRunView] = useState(null),
     [sideWidth, setSideWidth] = useState(() => readSession("inkharbor-dsh-width", 258)),
     [task, setTask] = useState(null),
     [sidebarPending, setSidebarPending] = useState(() => new Set()),
     [baseEffort, BE] = useState("auto"),
+    [conversationMode, setConversationMode] = useState("terminal"),
     [prefSaving, PF] = useState(false),
     [project, PR] = useState(null),
     [projectPath, PP] = useState(""),
@@ -473,7 +475,7 @@ function App() {
   const skillCatalogue = skillCatalogs[skillKey];
   const runs = runIndex?.runs ?? health?.activeRuns ?? [];
   const busyIds = new Set(runs.map(run => run.chat));
-  const runningIds = new Set(runs.filter(run => run.phase === "generating").map(run => run.chat));
+  const runningIds = new Set([...runs.filter(run => run.phase === "generating").map(run => run.chat), ...(runIndex?.terminalRunningChats || [])]);
   const terminalChats = runIndex?.terminalChats ?? health?.terminalChats ?? [];
   const approvalQueue = runs.flatMap(run => (run.approvals || []).map(item => ({ ...item, run: run.id, chat: run.chat })))
     .sort((a, b) => a.at - b.at);
@@ -489,8 +491,9 @@ function App() {
     });
   }, [runIndex]);
   const sessionView = panelState[cid]?.view || "chat";
-  const detailsMode = panelState[cid]?.details || "";
-  const detailsTab = panelState[cid]?.detailsTab || "details";
+  const defaultTerminalPanel = conversationMode === "terminal" && !!cid && terminalChats.includes(cid);
+  const detailsMode = panelState[cid]?.details ?? (defaultTerminalPanel ? "open" : "");
+  const detailsTab = panelState[cid]?.detailsTab || (defaultTerminalPanel ? "terminal" : "details");
   const term = query.trim();
   const snippets = matched?.term === term ? matched.results : NO_MATCHES;
   const setView = (view, id = cid) => { if (id) setPanelState(prev => ({ ...prev, [id]: { ...prev[id], view } })); };
@@ -501,8 +504,8 @@ function App() {
   useEffect(()=>{if(!runIndex)return; const next=runIndex.codexFocus||{}; const last=codexFocus.current; codexFocus.current=next;
     if(last) for(const [id,n] of Object.entries(next)) if(n>(last[id]||0)) setPanelState(prev=>({...prev,[id]:{...prev[id],details:prev[id]?.details||'open',detailsTab:'codex'}}));
   },[runIndex]);
-  const revealTerminal = () => setPanelState(prev => ({ ...prev, [cid]: { ...prev[cid],
-    details: prev[cid]?.details || "open", detailsTab: "terminal" } }));
+  const revealTerminal = useCallback((id = cid) => setPanelState(prev => ({ ...prev, [id]: { ...prev[id],
+    details: prev[id]?.details || "open", detailsTab: "terminal" } })), [cid]);
   const popRef = useRef(null);
   popRef.current = popup;
   const closePopup = useCallback((focus = false) => {
@@ -528,12 +531,17 @@ function App() {
   // stable draft target. Do not let an early Enter silently drop a turn.
   const composerRestoring = !sidebar || (!!cid && detail?.id !== cid);
   const terminalBusy = !!cid && terminalChats.includes(cid);
+  const nativeConversation = terminalBusy || (conversationMode === "terminal" && !active);
   const terminalLease = terminalBusy && detail?.id === cid ? detail.terminalLease : null;
   const nativeTerminal = terminalLease && terminalView?.lease === terminalLease ? terminalView : null;
   const terminalRunning = nativeTerminal && !nativeTerminal.sessionChanged &&
     ["busy", "running", "working", "waiting_for_input", "needs_attention", "blocked", "waiting"].includes(nativeTerminal.status);
   const nativeModelNotice = "原生 /model 会同时设为 Claude Code 新会话的默认模型。";
   const terminalPromptReady = !!nativeTerminal?.inputReady;
+  const terminalWaiting = nativeTerminal && ["waiting", "waiting_for_input", "blocked", "needs_attention"].includes(nativeTerminal.status);
+  useEffect(() => {
+    if (terminalWaiting) revealTerminal();
+  }, [terminalWaiting, terminalLease, revealTerminal]);
   const notify = useCallback((s) => {
     T(s);
     clearTimeout(tref.current);
@@ -560,7 +568,7 @@ function App() {
   useComposerHeight(input, draft.text, true);
   const slash = useSlashMenu({
     text: draft.text, draftKey: dk, enabled: canEditSlash, input, onChange: updateText, notify,
-    nativeOnly: terminalBusy || printWorking, terminal: terminalBusy,
+    nativeOnly: nativeConversation || printWorking, terminal: nativeConversation,
     nativeCommands: health?.slashCommands || [],
     models: modelNames, efforts: Object.fromEntries(["auto", ...(health?.efforts || [])].map(key => [key, effortNames[key]])),
     skillRows: skillCatalogue?.skills || [], skillStatus: !health?.cli || !health.skillsAvailable ? "unavailable" : skillCatalogue?.status,
@@ -570,7 +578,7 @@ function App() {
   useEffect(() => {
     if (canEditSlash && (slash.open || slash.intent) && !skillCatalogue && health?.cli && health.skillsAvailable) fetchSkills();
   }, [canEditSlash, slash.open, slash.intent?.name, skillKey, skillCatalogue, health?.cli, health?.skillsAvailable]);
-  const indentedSkill = !terminalBusy && !printWorking && !!slash.intent?.indented;
+  const indentedSkill = !nativeConversation && !printWorking && !!slash.intent?.indented;
   const commandHint = indentedSkill
     ? `/${slash.intent.name} 前有空白。请选择「执行 Skill」或「按原文发送」。`
     : slash.intent?.entry?.hint;
@@ -666,6 +674,7 @@ function App() {
         if (!alive) return;
         PS(res.projects);
         BE(prefs.defaultEffort); setBaseAccess(prefs.defaultAccess || "manual"); setFullConfirmed(!!prefs.fullAccessConfirmed);
+        setConversationMode(prefs.conversationMode || "terminal");
         setDetailsWidth(old => old ?? (Number(prefs.detailsWidth) || 0));
         setSidebar(layout); setListView(mode);
         const pref = prefs.lastProject || "",
@@ -1043,7 +1052,6 @@ function App() {
         const result = await api(`chats/${id}/options`, "POST", { key: "access", value });
         setBaseAccess(result.access);
         D(old => old?.id === id ? { ...old, access: result.access } : old);
-        if (terminalBusy && result.applied === "terminal") revealTerminal();
         if (active || terminalBusy) {
           const text = { terminal: "已发送原生 /plan。", reconnect: "所选权限下次连接终端生效；当前可在终端按 Shift+Tab 切换。",
             live: "已将权限交给当前 CLI。", next: "权限在下一轮新建 CLI 进程时生效。" }[result.applied];
@@ -1072,7 +1080,6 @@ function App() {
     const note = text => setOptionNotes(old => ({ ...old, [id]: { key, text } }));
     note(`正在应用${field}…`);
     const change = previous.then(async () => {
-      if (terminalBusy) revealTerminal();
       try {
         const { applied } = await api(`chats/${id}/options`, "POST", { key, value });
         if (applied === "terminal" && key === "model") {
@@ -1131,18 +1138,12 @@ function App() {
     }
   }
   async function sendToTerminal(nativeCommand) {
-    if (!nativeCommand && (!draft.text.trim() && !draft.files.length || readingFiles)) return;
     revealTerminal();
     if (!terminalLease) { notify("终端正在连接。"); return; }
     busy.current = true; P(true);
-    const target = dk;
     try {
       await optionWrites.current.get(cid);
-      await api(`chats/${cid}/terminal/${terminalLease}/send`, "POST", {
-        text: nativeCommand ?? draft.text,
-        files: nativeCommand ? [] : draft.files.map(({ name, data }) => ({ name, data })),
-      });
-      if (!nativeCommand) { patch({ text: "", files: [] }, target); focusComposerSoon(); }
+      await api(`chats/${cid}/terminal/${terminalLease}/send`, "POST", { text: nativeCommand });
     } catch (e) { notify(e.message); }
     finally { busy.current = false; P(false); }
   }
@@ -1153,7 +1154,7 @@ function App() {
   async function send(slashDelivery = null) {
     if (!slashDelivery && draft.text.trim()==='/codex' && !draft.files.length) {
       if (busy.current) return;
-      if (cid) { revealCodex(); patch({text:''});return; }
+        if (cid) { revealCodex(); patch({text:''});return; }
       busy.current=true;
       try {
         await permissionWrite.current; const id=(await api('chats','POST',{project})).id;
@@ -1164,9 +1165,8 @@ function App() {
       } catch(e) {notify(e.message)} finally {busy.current=false} return;
     }
     if (composerRestoring || busy.current) return;
-    if (terminalBusy) { await sendToTerminal(); return; }
     if (fileReads.current.has(dk)) { notify("正在读取材料，完成后再发送。"); return; }
-    if (!draft.text.trim()) {
+    if (!draft.text.trim() && !(nativeConversation && draft.files.length)) {
       if (draft.files.length) notify("请先输入消息；附件不会单独发送。");
       return;
     }
@@ -1176,7 +1176,7 @@ function App() {
     if (!indentedSkill && slashDelivery) return;
     const literal = slashDelivery === "literal";
     let skill = null;
-    if (!printWorking && slash.intent && !literal) {
+    if (!nativeConversation && !printWorking && slash.intent && !literal) {
       const { name, args } = slash.intent;
       const entry = slash.intent.entry;
       if (!name) { slash.show(); return; }
@@ -1203,7 +1203,7 @@ function App() {
       skill = entry?.kind === "skill" || indentedSkill ? name : null;
     }
     if (!health?.cli) { M("setup"); return; }
-    const quotes = printWorking ? [] : Object.entries(draft.quotes);
+    const quotes = nativeConversation || printWorking ? [] : Object.entries(draft.quotes);
     ++navEpoch.current;
     setAnchor(null); setJump(null); setTrail([]); setView("chat");
     busy.current = true;
@@ -1230,13 +1230,20 @@ function App() {
         W((old) => ({ ...old, [id]: old[src] || EMPTY }));
       }
       await optionWrites.current.get(id);
-      await api("chats/" + id + "/turn", "POST", body);
+      const result = await api("chats/" + id + "/turn", "POST", body);
+      if (result.awaitingInput) {
+        setPendingTerminalTurn({ chat: id, lease: result.terminal, text: body.text, files: draft.files });
+        if (selected.current === id) revealTerminal(id);
+        await load(id);
+        return;
+      }
       W((old) => {
         const next = { ...old };
         delete next[src];
         next[id] = { ...EMPTY, model: body.model, effort: body.effort, ...(printWorking ? { quotes: draft.quotes } : {}) };
         return next;
       });
+      if (result.terminal && selected.current === id) focusComposerSoon();
       await Promise.all([load(id), listRefresh(), healthRefresh()]);
     } catch (e) {
       notify(e.message);
@@ -1252,6 +1259,17 @@ function App() {
       P(false);
     }
   }
+  useEffect(() => {
+    if (!pendingTerminalTurn || pendingTerminalTurn.chat !== cid || detail?.id !== cid || posting) return;
+    const pending = pendingTerminalTurn;
+    if (draft.text !== pending.text || draft.files !== pending.files || detail.terminalLease !== pending.lease) {
+      setPendingTerminalTurn(null);
+    } else if (!terminalWaiting && terminalPromptReady && terminalLease === pending.lease) {
+      setPendingTerminalTurn(null);
+      send();
+    }
+  }, [pendingTerminalTurn, cid, detail?.id, detail?.terminalLease, posting, draft.text, draft.files,
+    terminalWaiting, terminalPromptReady, terminalLease]);
   async function jumpToActive() {
     const target = otherRuns[0]?.chat;
     if (!target) return;
@@ -1492,7 +1510,7 @@ function App() {
     const kind = fromHeader ? "header" : "chat";
     if (popup?.kind === kind && popup.target === chat.id && e.type !== "contextmenu") { closePopup(true); return; }
     const row = list.find(c => c.id === chat.id) || chat;
-    const canFork = !!health?.fork && !!(row.canFork || chat.messages?.some(m => m.canFork));
+    const canFork = conversationMode === "print" && !!health?.fork && !!(row.canFork || chat.messages?.some(m => m.canFork));
     const menu = sessionMenu(chat, chatActions, { pinned: sidebar?.chats[chat.id] != null, canFork, fromHeader });
     setPopup(captureMenu(e, chat.id, kind, "会话选项", menu));
   }
@@ -1676,7 +1694,7 @@ function App() {
             </div>
           ) : cid && detail ? (
             <Transcript key={cid} detail={detail} notify={notify} titles={titles} anchor={anchor} onOpenRef={openRef} onCopyRef={copyRef} Mark={Mark}
-              jump={jump} onLocated={locate} view={sessionView} setView={setView} onFork={forkAt} allowFork={!!health?.fork} onOutput={outputAction} onOutputMenu={outputContext} />
+              jump={jump} onLocated={locate} view={sessionView} setView={setView} onFork={forkAt} allowFork={conversationMode === "print" && !!health?.fork} onOutput={outputAction} onOutputMenu={outputContext} />
           ) : (
             <Welcome
               health={health}
@@ -1712,12 +1730,12 @@ function App() {
               }}
             >
               {!!refs.length && <section className="draftRefs" aria-label="本轮内部引用">
-                <small>{terminalBusy || printWorking ? "此通道将正文原样送给 Claude；需要引用内容时请先粘贴到正文。" : "发送链接时会附上标题、本机路径和会话编号（见发送回执）；默认不附上原文"}</small>
+                <small>{nativeConversation || printWorking ? "此通道将正文原样送给 Claude；需要引用内容时请先粘贴到正文。" : "发送链接时会附上标题、本机路径和会话编号（见发送回执）；默认不附上原文"}</small>
                 {refs.map(r => <div className="draftRef" key={r.uri}>
                   <span title={titles.get(r.cid)}><Link2 size={13}/> {r.mid ? `${++quoteNumber}. ` : "会话 · "}{titles.get(r.cid) || (r.mid ? "本机消息" : "本机会话")}</span>
                   <button type="button" disabled={posting} onClick={() => openRef(r)}>{r.mid ? "定位原文" : "打开会话"}</button>
                   {r.mid && (draft.quotes[r.uri] ? <button type="button" disabled={posting} onClick={() => { const next = { ...draft.quotes }; delete next[r.uri]; patch({ quotes: next }); }}>取消附文（{draft.quotes[r.uri].end-draft.quotes[r.uri].start} 字）</button> :
-                    !terminalBusy && !printWorking && <button type="button" disabled={posting} onClick={() => previewRef(r)}>预览并附上原文</button>)}
+                    !nativeConversation && !printWorking && <button type="button" disabled={posting} onClick={() => previewRef(r)}>预览并附上原文</button>)}
                 </div>)}
               </section>}
               {draft.files.length > 0 && (
@@ -1740,10 +1758,10 @@ function App() {
                   })}
                 </div>
               )}
-              {!!draft.files.length && terminalBusy && <div className="attachmentHint" id="attachment-hint">
-                附件会以原生路径附在发出的正文中。
+              {!!draft.files.length && nativeConversation && <div className="attachmentHint" id="attachment-hint">
+                附件会以原生 @ 路径附在正文中。需要时可请 Claude 读取附件。
               </div>}
-              {draft.files.length > 0 && !terminalBusy && <p className="attachmentHint" id="attachment-hint">
+              {draft.files.length > 0 && !nativeConversation && <p className="attachmentHint" id="attachment-hint">
                 {draft.text.trim() ? "所选材料将随本轮消息发送。" : "请先输入消息；附件不会单独发送。"}
               </p>}
               <textarea
@@ -1782,7 +1800,7 @@ function App() {
                 add={{ title: "可选择、拖入或粘贴图片和文件；" + attachmentLimitLabel, click: () => attach.current?.click() }}
                 pasteAvailable={health?.fileClipboard} paste={() => addFiles(null, true, true)} posting={posting}
                 showStop={printGenerating || terminalRunning} stopping={stopping} stop={stop}
-                sending={posting || readingFiles || composerRestoring || (!draft.text.trim() && !(terminalBusy && draft.files.length))}
+                sending={posting || readingFiles || composerRestoring || (!draft.text.trim() && !(nativeConversation && draft.files.length))}
                 send={() => send(indentedSkill ? "skill" : null)} terminalReady={terminalBusy ? !!terminalPromptReady : undefined}
                 sendName={terminalBusy ? "发送到原生终端" : printWorking ? "发送" : indentedSkill ? "执行 Skill" : slash.intent?.entry ? "执行命令" : "发送"}
                 sendLabel={terminalBusy ? "发送至终端" : printWorking ? "发送" : indentedSkill ? "执行 Skill" : slash.intent?.entry ? "执行" : "发送"} />
@@ -1796,8 +1814,10 @@ function App() {
             </details>}
             {!!nativeTerminal?.background && <button type="button" className="backgroundStatus quiet" title="在原生终端打开 /tasks，可单独停止任务"
               disabled={posting} onClick={() => !busy.current && sendToTerminal("/tasks")}>后台任务 {nativeTerminal.background} 项运行中 · 管理</button>}
-            {terminalBusy && ["waiting", "waiting_for_input", "blocked", "needs_attention"].includes(nativeTerminal?.status) &&
-              <button type="button" className="questionTerminalHint" onClick={revealTerminal}>Claude Code 等待操作 · 去原生终端处理</button>}
+            {terminalWaiting && <button type="button" className="questionTerminalHint" onClick={() => revealTerminal()}>终端在等你确认 · 去原生终端处理</button>}
+            {pendingTerminalTurn?.chat === cid && terminalWaiting && <div className="composerOptionNote" role="status">
+              终端就绪后发送这条消息。 <button type="button" className="quiet" onClick={() => setPendingTerminalTurn(null)}>取消待发送</button>
+            </div>}
             {!!runIndex?.codexPending?.[cid] && <button type="button" className="backgroundStatus quiet" onClick={revealCodex}>Codex 有 {runIndex.codexPending[cid]} 条新回报 · 查看</button>}
             <div className="composerfoot compactFoot">
               {detail?.id === cid && !!detail?.messages?.length && <Metrics key={`${cid}:${draft.model}:${health?.routeId}:${terminalBusy}`}
@@ -1806,7 +1826,7 @@ function App() {
                 contextChannel={terminalBusy ? "terminal" : active ? "print" : null}
                 canRead={!terminalBusy && !active && health?.cli && detail.nativeReady} readContext={() => api(`chats/${cid}/context-usage`, "POST", {model:draft.model})}/>}
               <div className="routeIndicator">
-                {terminalBusy ? <button type="button" className="routeHint" onClick={revealTerminal} aria-label="查看原生终端"
+                {terminalBusy ? <button type="button" className="routeHint" onClick={() => revealTerminal()} aria-label="查看原生终端"
                   title={nativeTerminal?.sessionChanged ? "原生终端已切换会话" : "通过原生终端 · 点击查看"}><ShieldCheck size={13}/><span>{nativeTerminal?.sessionChanged ? "原生终端已切换会话" : "通过原生终端 · 点击查看"}</span></button> : otherRuns.length > 0 ? (
                   <button className="jumpActive" title={`${otherRuns.length} 个其他会话在运行 · 查看`} aria-label={`${otherRuns.length} 个其他会话在运行 · 查看`} onClick={jumpToActive}>
                     <Layers size={13}/><span>{otherRuns.length} 个其他会话在运行 · 查看</span>
@@ -1859,15 +1879,14 @@ function App() {
           }}
         >
           <p className="desc">
-            选择项目后，Claude Code
-            会在该目录启动，可按需查找、读取文件，不会编辑文件或运行终端命令。已有对话始终属于原项目。
+            Claude Code 会在所选目录启动，工具访问由原生权限档位处理。已有对话始终属于原项目。
           </p>
           <div className="projectList" aria-label="项目列表">
             {[
               {
                 id: null,
                 name: "普通对话",
-                path: "不关联文件夹，不开放项目读取工具",
+                path: "使用工作台的默认会话目录",
               },
               ...projects,
             ].map((x) => (
@@ -1939,6 +1958,19 @@ function App() {
             <span>当前路由</span>
             <b>{health?.route || "检测中"}</b>
           </div>
+          <label className="checkrow prefRow">
+            <span>对话方式</span>
+            <select value={conversationMode} disabled={prefSaving} onChange={async e => {
+              const value = e.target.value;
+              PF(true);
+              try { setConversationMode((await api("preferences", "PATCH", { conversationMode: value })).conversationMode); }
+              catch (err) { notify(err.message); }
+              finally { PF(false); }
+            }}>
+              <option value="terminal">原生终端（默认）</option><option value="print">直接调用</option>
+            </select>
+          </label>
+          <p className="desc">已连接的会话沿用当前进程，结束连接后按新设置启动。对话分叉和编辑重发使用直接调用。</p>
           <CodexReleaseSetting api={api} notify={notify}/>
           <div className={"notePanel " + (health?.ready ? "good" : "")}>
             <ShieldCheck size={18} />

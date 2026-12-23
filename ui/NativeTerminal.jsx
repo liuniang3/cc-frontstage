@@ -163,7 +163,6 @@ export function NativeTerminal({ api, detail, health, options, beforeStart, chan
     const resize = new ResizeObserver(size);
     resize.observe(host.current);
     size();
-    term.focus();
     async function poll() {
       try {
         const r = await post("poll", { after: rev });

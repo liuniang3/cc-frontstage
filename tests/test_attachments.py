@@ -10,7 +10,8 @@ from attachments import AttachmentError, MAX_TOTAL_BYTES, StagedAttachments, dec
 from engine import cli_stdin
 from offline_lab import Lab
 
-PNG = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jMroAAAAASUVORK5CYII='
+# Valid 20 × 20 RGB PNG. New Claude Code builds validate images before sending.
+PNG = 'iVBORw0KGgoAAAANSUhEUgAAABQAAAAUCAIAAAAC64paAAAAGklEQVR4nGNQmPCBbMQwqnlU86jmUc0DqxkA7mmKHxL7bywAAAAASUVORK5CYII='
 PDF = base64.b64encode(b'%PDF-1.4\n% offline test fixture\n%%EOF\n').decode('ascii')
 TEXT = base64.b64encode(b'NATIVE-ONLY-ATTACH-FIXTURE').decode('ascii')
 

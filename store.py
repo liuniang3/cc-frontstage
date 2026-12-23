@@ -140,8 +140,9 @@ class Store:
                 "defaultEffort": "auto",
                 "lastProject": None,
                 "fullAccessConfirmed": False,
+                "conversationMode": "terminal",
                 **dict(self.db.execute(
-                    "select key,val from prefs where key in ('defaultEffort', 'lastProject', 'fullAccessConfirmed', 'detailsWidth', 'defaultAccess')"
+                    "select key,val from prefs where key in ('defaultEffort', 'lastProject', 'fullAccessConfirmed', 'detailsWidth', 'defaultAccess', 'conversationMode')"
                 ).fetchall()),
             }
 

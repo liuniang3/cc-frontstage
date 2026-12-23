@@ -176,6 +176,7 @@ def test_new_chat_defaults_and_last_project_persist_across_processes(lab):
         "defaultEffort": "medium",
         "lastProject": pr["id"],
         "fullAccessConfirmed": False,
+        "conversationMode": "print",
     }
     with pytest.raises(error.HTTPError):
         lab.api("preferences", "PATCH", {"defaultEffort": "invalid"})
@@ -183,4 +184,4 @@ def test_new_chat_defaults_and_last_project_persist_across_processes(lab):
         lab.api("preferences", "PATCH", {"lastProject": "unknown_project"})
     assert lab.api(
         "preferences", "PATCH", {"defaultEffort": "auto", "lastProject": None}
-    ) == {"defaultEffort": "auto", "lastProject": None, "fullAccessConfirmed": False}
+    ) == {"defaultEffort": "auto", "lastProject": None, "fullAccessConfirmed": False, "conversationMode": "print"}

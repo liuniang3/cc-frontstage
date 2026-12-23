@@ -397,17 +397,20 @@ class Transcript:
 
 def explain_error(s, code=None):
     s = s.lower()
+    if "claude_client_not_allowed" in s or "only allows authorized claude code clients" in s:
+        return "当前供应商分组只允许交互式 Claude Code，直接调用方式被拒；请使用原生终端方式。"
     if rate_limited(s):
         return "上游限流，请稍后手动重试。"
     if ("bypasspermissions" in s or "--dangerously-skip-permissions" in s) and any(
         marker in s for marker in ("cannot", "not allowed", "disabled", "not permitted", "sudo", "root")
     ):
         return "Claude Code 未允许完全访问。请切到「手动审批」重试。"
+    if "403" in s or "forbidden" in s:
+        return "当前供应商拒绝了这次请求。请查看 CLI 返回的具体原因。"
     if any(
         x in s
         for x in (
             "401",
-            "403",
             "authentication",
             "invalid api key",
             "unauthorized",

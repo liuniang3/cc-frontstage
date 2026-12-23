@@ -16,6 +16,15 @@ from native_models import is_reader
 from store import uid
 
 INPUT_STATUS = {"idle", "busy", "running", "working"}
+WAIT_STATUS = {"waiting", "waiting_for_input", "needs_attention", "blocked"}
+ACTIVE_STATUS = (INPUT_STATUS - {'idle'}) | WAIT_STATUS
+# Some startup and login pickers appear before Claude writes a registration.
+ANSI = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]")
+STARTUP_PICKER = re.compile(r"(?:trust this (?:repository|folder)|is this a project you|"
+                    r"select login method|choose how to log in|log in to claude|login method|"
+                    r"select (?:a |your )?(?:terminal style|theme))", re.I)
+PICKER = re.compile(r"(?:switch model\?|enter to (?:confirm|save|select)|"
+                    r"(?:approve|accept) this plan|would you like to proceed)", re.I)
 STATUS = {
     "idle",
     "busy",
@@ -159,7 +168,7 @@ class Console:
         self.finish_lock = threading.Lock()
         self.view_cond = threading.Condition()
         self.view_rev = 0
-        self.view = {"status": "starting", "sessionChanged": False, "done": False}
+        self.view = {"status": "starting", "sessionChanged": False, "inputReady": False, "done": False}
         self.view_rows = {}
         self.monitor_end = threading.Event()
         self.staged = []
@@ -169,7 +178,14 @@ class Console:
         cols, rows = dimensions(data)
         self.dims = {"cols": cols, "rows": rows}
         self.control_tail = ""
+        self.screen_tail = ""
+        self.picker = False
+        self.startup_picker = False
         self.bracketed = False
+        self.last_use = self.last_view = time.monotonic()
+        self.manual_edit = False
+        self.retiring = False
+        self.closed = threading.Event()
         self.buffer = deque()
         self.rev = self.size = 0
         self.finished = False
@@ -201,6 +217,20 @@ class Console:
                         protocol = self.control_tail + data
                         for match in re.finditer(r"\x1b\[\?2004([hl])", protocol):
                             self.bracketed = match[1] == "h"
+                        starting = self.view['status'] == 'starting' or self.startup_picker
+                        if not self.bracketed or starting:
+                            # ConPTY advances to the next word using CHA (CSI G)
+                            # instead of emitting the spaces seen on screen.
+                            words = self.screen_tail + ANSI.sub(lambda m: ' ' if m[0].endswith('G') else '', data)
+                            self.screen_tail = words[-1024:]
+                            if starting and STARTUP_PICKER.search(words):
+                                self.startup_picker = True
+                        if self.bracketed:
+                            self.picker = False
+                            if not starting:
+                                self.screen_tail = ""
+                        else:
+                            self.picker = self.picker or bool(PICKER.search(self.screen_tail))
                         if self.option_sent or self.options:
                             self._observe_option(protocol)
                         self.control_tail = protocol[-15:]
@@ -279,15 +309,60 @@ class Console:
                 self.view_cond.notify_all()
 
     def snapshot(self, after):
+        with self.lock:
+            self.last_view = time.monotonic()
         with self.view_cond:
             if self.view_rev == after and not self.view["done"]:
                 self.view_cond.wait_for(lambda: self.view_rev != after, 10)
             return {**self.view, "rev": self.view_rev,
                     "messages": [msg for v, msg in self.view_rows.values() if v > after]}
 
+    def wait_for_input(self):
+        with self.view_cond:
+            self.view_cond.wait_for(lambda: self.view["inputReady"] or self.view["done"] or
+                                   self.view["status"] in WAIT_STATUS or self.view["sessionChanged"], 12)
+            if self.view["inputReady"] and not self.view["done"]:
+                return
+            if self.view["status"] in WAIT_STATUS:
+                raise Problem("终端在等你确认。处理后可发送，草稿已保留。", 409)
+            if self.view["done"] or self.view["sessionChanged"]:
+                raise Problem("原生终端已退出或切换会话。", 409)
+            raise Problem("原生终端仍在启动，草稿已保留。", 409)
+
+    def try_idle_exit(self, now, idle_for, view_for):
+        """Only send the native exit shortcut to an empty, idle editor."""
+        with self.lock:
+            if (self.mode == "attach" or self.finished or self.retiring or self.manual_edit or
+                    self.options or self.option_sent or self.picker or not self.bracketed or
+                    self.view['status'] != 'idle' or self.view['sessionChanged'] or self.view['background'] or
+                    now - self.last_use < idle_for or now - self.last_view < view_for):
+                return
+            r = registration(self.writer_pid)
+            if not r or r['native'] != self.native or r['status'] != 'idle':
+                return
+            self.retiring = True
+        try:
+            for _ in range(2):
+                with self.lock:
+                    if self.finished or not self.pty.isalive():
+                        return
+                    r = registration(self.writer_pid)
+                    if not r or r['native'] != self.native or r['status'] != 'idle':
+                        return
+                    self.pty.write("\x04")
+                if self.monitor_end.wait(.25):
+                    return
+            self.monitor_end.wait(1.5)
+        except (OSError, RuntimeError):
+            pass
+        finally:
+            with self.lock:
+                self.retiring = False
+                self.last_use = time.monotonic()
+
     def queue_option(self, command):
         with self.lock:
-            if self.finished:
+            if self.finished or self.retiring:
                 raise Problem("终端已退出。", 409)
             self.options.append(command)
             self.advance_options()
@@ -337,6 +412,7 @@ class Console:
     def _paste(self, text, reg):
         self.pty.write("\x1b[200~" + text + "\x1b[201~\r")
         self.submitted_at = time.monotonic()
+        self.last_use = self.submitted_at
         self.submitted_status = reg["statusAt"]
         self.interrupted = False
 
@@ -354,12 +430,12 @@ class Console:
                 if not self.option_changed.wait_for(lambda: not self.options and not self.option_sent, 1):
                     raise Problem("请先处理右侧终端的提示。", 409)
             r = registration(self.writer_pid)
-            if self.finished or not r or r["native"] != self.native:
+            if self.finished or self.retiring or not r or r["native"] != self.native:
                 raise Problem("终端已退出或切换会话。", 409)
             # The 2.1.337 editor stays open during work and owns its queue.
             # Its registration marks native menus and approvals as waiting.
             if idle_only and r["status"] != "idle": raise Problem("Codex 回报等终端空闲后送入。",409)
-            if not self.bracketed or r["status"] not in INPUT_STATUS:
+            if not self.bracketed or self.picker or r["status"] not in INPUT_STATUS:
                 raise Problem("请先处理右侧终端的提示。" if r["status"] != "starting" else "终端正在启动。", 409)
             # Bracketed paste preserves the entered Unicode and newlines. A
             # terminal Enter submits it; no command, prefix or prompt is added.
@@ -368,6 +444,7 @@ class Console:
     def interrupt(self):
         with self.lock:
             if not self.finished:
+                self.last_use = time.monotonic()
                 self.interrupted = True
                 self.pty.write("\x1b")
 
@@ -393,13 +470,17 @@ class Console:
 
     def input(self, data):
         with self.lock:
-            if self.finished:
+            if self.finished or self.retiring:
                 raise Problem("终端已退出。", 409)
             if (
                 set(data) == {"text"}
                 and isinstance(data["text"], str)
                 and 0 < len(data["text"]) <= 16384
             ):
+                self.last_use = time.monotonic()
+                # A manually edited TUI may contain an unsent draft.
+                if self.view['inputReady']:
+                    self.manual_edit = data['text'] != '\r'
                 self.pty.write(data["text"])
             elif set(data) == {"cols", "rows"}:
                 self.pty.set_size(*dimensions(data))

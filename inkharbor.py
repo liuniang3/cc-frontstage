@@ -317,7 +317,7 @@ class Handler(BaseHTTPRequestHandler):
                 return self.reply(200, d.live_option(m[1], self.body()))
             m = re.fullmatch("/api/chats/" + UUID + "/turn", p)
             if m and method == "POST":
-                return self.reply(202, {"run": d.submit(m[1], self.body(MAX_TURN_BODY))})
+                return self.reply(202, d.conversation_turn(m[1], self.body(MAX_TURN_BODY)))
             m = re.fullmatch("/api/runs/" + UUID + "/approval/" + UUID, p)
             if m and method == "POST":
                 body = self.body()

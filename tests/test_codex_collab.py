@@ -334,12 +334,12 @@ def test_three_channels_share_written_receipts_and_busy_terminal_waits(tmp_path)
     term = Console.__new__(Console)
     term.chat = cid
     term.native = sid
-    term.released = term.finished = False
+    term.released = term.finished = term.retiring = term.picker = False
     term.bracketed = True
     term.options, term.option_sent = [], None
     term.lock = threading.RLock()
     term.writer_pid = 123
-    term.view = {"status": "busy"}
+    term.view = {"status": "busy", "inputReady": True}
     buf = []
     term.pty = S(write=buf.append)
     d.terminals[cid] = term

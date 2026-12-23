@@ -116,6 +116,33 @@ def test_authentication_failure_not_answer(lab):
     assert not lab.api("health")["busy"]
 
 
+def test_direct_call_403_distinguishes_interactive_only_provider(lab):
+    for prompt, note in [('MOCK_403_CLIENT', '请使用原生终端方式'), ('MOCK_403_GENERIC', '拒绝了这次请求')]:
+        cid = lab.api('chats', 'POST', {})['id']
+        status, _ = lab.finish(lab.turn(cid, prompt))
+        assert status['state'] == 'error' and note in status['note'] and '认证没有通过' not in status['note']
+        # The official CLI can make more than one request while processing a
+        # single turn. The workbench must not start a terminal or a second turn.
+        assert len(lab.api(f'chats/{cid}')['messages']) == 2
+        assert lab.api(f'chats/{cid}/terminal')['kind'] != 'owned'
+
+
+def test_native_default_opus_and_sonnet_rates(lab):
+    from metrics import FIELDS, estimate
+
+    measured = []
+    for alias in ('opus', 'sonnet'):
+        for field in ('input', 'output', 'cacheRead'):
+            lab.mock.rate_probe = FIELDS[field]
+            cid = lab.api('chats', 'POST', {})['id']
+            turn, _ = lab.finish(lab.turn(cid, 'PRICE_PROBE_QA', model=alias))
+            model = lab.mock.calls[-1]['model']
+            assert turn['state'] == 'done' and turn['meta']['reportedTotals'][field] == 1000
+            amount = turn['meta']['reportedTotals']['costUsd']
+            measured.append((model, field, amount, estimate(model, {field:1000})))
+    assert all(expected == pytest.approx(actual) for _, _, actual, expected in measured), measured
+
+
 def test_restart_and_delete(lab):
     cid = lab.api("chats", "POST", {})["id"]
     s, _ = lab.finish(lab.turn(cid, "remember PINE-27"))

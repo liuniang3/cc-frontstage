@@ -720,6 +720,7 @@ def test_terminal_option_waits_for_echo_empty_editor_and_user_confirmation(monke
     writes = []
     term = Console.__new__(Console)
     term.native, term.writer_pid, term.finished = "fixture", 1, False
+    term.retiring = False
     term.pty = SimpleNamespace(write=writes.append)
     term.lock = threading.RLock()
     term.option_changed = threading.Condition(term.lock)

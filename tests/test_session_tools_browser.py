@@ -12,6 +12,151 @@ from test_dsh_browser import browser, window, btn, item, emit
 from quota import plans
 
 
+def test_default_terminal_first_send_hidden_stop_prompt_and_direct_switch(tmp_path):
+    import os
+    from native_history import long_path
+    from offline_lab import Lab
+    from test_turn_recovery import wait_for
+
+    fixture = Lab(tmp_path, os.getenv('INKHARBOR_TEST_EXE'), conversation='terminal')
+    gate = fixture.mock.meter_continue = threading.Event()
+    try:
+        assert fixture.api('preferences')['conversationMode'] == 'terminal'
+        cwd = fixture.data / 'workspace'
+        (fixture.cfg / '.claude.json').write_text(json.dumps({'hasCompletedOnboarding':True,
+            'projects':{cwd.as_posix():{'hasTrustDialogAccepted':True}}}), 'utf-8')
+        cid = new(fixture, '默认原生对话')
+        chat = f'chats/{cid}'
+        with sync_playwright() as pw:
+            br = browser(pw)
+            pg, errors = window(br, fixture)
+            btn(pg, '默认原生对话').click()
+            box = pg.get_by_role('textbox', name='消息', exact=True)
+            box.fill('  PINE-27 原样送达\n原生模式首轮')
+            btn(pg,'发送').click()
+            panel = pg.get_by_role('region', name='原生终端')
+            expect(panel).to_be_visible(timeout=16000)
+            expect(panel.locator('.xterm-rows')).to_contain_text('原生模式首轮', timeout=16000)
+            send = btn(pg,'发送到原生终端')
+            latest = lambda: (fixture.api(chat)['messages'] or [{}])[-1]
+            wait_for(lambda: latest().get('state')=='done' and latest().get('role')=='assistant', 18)
+            assert fixture.api(chat)['messages'][0]['text'] == '  PINE-27 原样送达\n原生模式首轮'
+            info = fixture.api(chat+'/terminal'); lease = info['lease']
+            native = fixture.api(chat+'/identity')['id']
+            btn(pg,'关闭会话详情').click()
+            expect(panel).to_have_count(0)
+            box.fill('RECALL_MARKER'); send.click()
+            expect(pg.get_by_text('记得：PINE-27。', exact=True)).to_be_visible(timeout=16000)
+            expect(panel).to_have_count(0)
+            wait_for(lambda: latest()['state']=='done', 12)
+            box.fill('LIVE_METER_QA 停止'); send.click()
+            expect(btn(pg,'停止')).to_be_visible(timeout=15000)
+            btn(pg,'停止').click()
+            wait_for(lambda: latest()['state']=='stopped', 15)
+            expect(panel).to_have_count(0)
+            expect(send).to_have_attribute('data-terminal-ready','true',timeout=12000)
+            box.fill('PERMISSION_QA_WRITE=not-approved.txt'); send.click()
+            expect(pg.get_by_text('终端在等你确认',exact=False)).to_be_visible(timeout=15000)
+            expect(panel.locator('.xterm-rows')).to_contain_text('Do you want to create',timeout=12000)
+            assert fixture.api(chat+'/terminal')['lease'] == lease and not (cwd/'not-approved.txt').exists()
+            fixture.api(f'{chat}/terminal/{lease}/input','POST',{'text':'\x1b'})
+            expect(send).to_have_attribute('data-terminal-ready','true',timeout=12000)
+            btn(pg, '连接与设置').click()
+            mode = pg.get_by_label('对话方式')
+            expect(mode).to_have_value('terminal')
+            mode.select_option('print')
+            wait_for(lambda: fixture.api('preferences')['conversationMode']=='print', 8)
+            pg.keyboard.press('Escape')
+            btn(pg,'结束终端连接').click()
+            expect(btn(pg,'发送')).to_be_visible(timeout=12000)
+            box.fill('RECALL_MARKER'); btn(pg,'发送').click()
+            wait_for(lambda: latest()['state']=='done' and latest()['meta'].get('source')!='terminal', 15)
+            assert latest()['text']=='记得：PINE-27。' and fixture.api(chat+'/identity')['id']==native
+            journal = next(long_path(fixture.cfg/'projects').rglob(f'{native}.jsonl'))
+            rows = [json.loads(line) for line in journal.read_text('utf-8').splitlines() if '"entrypoint"' in line]
+            users = [row for row in rows if row.get('type')=='user' and row.get('message', {}).get('role')=='user']
+            assert users[0]['entrypoint'] == 'cli' and users[-1]['entrypoint'] == 'sdk-cli'
+            assert not errors
+            br.close()
+    finally:
+        gate.set()
+        fixture.close()
+
+
+def test_default_idle_terminal_retires_and_resumes_same_native_session(tmp_path, monkeypatch):
+    from offline_lab import Lab
+    from service import Desk
+    from test_turn_recovery import wait_for
+
+    # Exercise the production timer against the official CLI with a short clock
+    # window. The browser test above separately uses the packaged HTTP entry point.
+    fixture = Lab(tmp_path, conversation='terminal')
+    desk = None
+    try:
+        for key, value in fixture.env.items():
+            monkeypatch.setenv(key, value)
+        monkeypatch.setattr('service.TERMINAL_IDLE_SECONDS', 2.0)
+        monkeypatch.setattr('service.TERMINAL_VIEW_GRACE', .6)
+        root = tmp_path / 'idle-desk'; root.mkdir()
+        cwd = root / 'workspace'
+        (fixture.cfg / '.claude.json').write_text(json.dumps({'hasCompletedOnboarding':True,
+            'projects':{cwd.as_posix():{'hasTrustDialogAccepted':True}}}), 'utf-8')
+        desk = Desk(root)
+        cid = desk.store.create()
+        first = desk.conversation_turn(cid, {'text':'PINE-27 记住上下文'})['terminal']
+        original = desk.terminal_lease(cid,first)
+        wait_for(lambda: desk.detail(cid)['messages'] and desk.detail(cid)['messages'][-1]['state']=='done', 15)
+        assert original.closed.wait(10)
+        assert desk.detail(cid)['nativeId'] == original.native
+        second = desk.conversation_turn(cid, {'text':'RECALL_MARKER'})['terminal']
+        assert first != second and desk.terminal_lease(cid,second).mode == 'resume'
+        wait_for(lambda: desk.detail(cid)['messages'][-1]['text']=='记得：PINE-27。',15)
+        assert desk.detail(cid)['nativeId'] == original.native
+    finally:
+        if desk:
+            desk.shutdown()
+            desk.store.close()
+        fixture.close()
+
+
+def test_default_terminal_waits_for_native_directory_trust(tmp_path):
+    import os
+    from offline_lab import Lab
+    from test_turn_recovery import wait_for
+
+    fixture = Lab(tmp_path, os.getenv('INKHARBOR_TEST_EXE'), conversation='terminal')
+    try:
+        (fixture.cfg / '.claude.json').write_text(json.dumps({'hasCompletedOnboarding':True}), 'utf-8')
+        folder = tmp_path / 'untrusted-project'; folder.mkdir()
+        project = fixture.api('projects','POST',{'path':str(folder)})['project']['id']
+        cid = new(fixture, '信任确认', project)
+        chat = f'chats/{cid}'
+        with sync_playwright() as pw:
+            br = browser(pw); pg, errors = window(br, fixture)
+            btn(pg, '信任确认').click()
+            box = pg.get_by_role('textbox', name='消息', exact=True)
+            box.fill('PINE-27 信任后才发送')
+            btn(pg,'发送').click()
+            console = pg.get_by_role('region',name='原生终端')
+            expect(console.locator('.xterm-rows')).to_contain_text(re.compile('trust this (folder|repository)|project you.*trust',re.I),timeout=10000)
+            expect(pg.get_by_text('终端就绪后发送这条消息。',exact=False)).to_be_visible(timeout=15000)
+            assert not fixture.mock.calls and not fixture.api(chat)['messages']
+            assert not pg.evaluate("Boolean(document.activeElement?.closest('.nativeScreen'))")
+            lease = fixture.api(chat+'/terminal')['lease']
+            # Emulates the user confirming in this isolated ConPTY, without
+            # injecting keyboard events into any Windows window or app.
+            if 'No, exit' in console.locator('.xterm-rows').inner_text():
+                fixture.api(f'{chat}/terminal/{lease}/input','POST',{'text':'\x1b[B'})
+                expect(console.locator('.xterm-rows')).to_contain_text(re.compile(r'❯\s*Yes',re.I))
+            fixture.api(f'{chat}/terminal/{lease}/input','POST',{'text':'\r'})
+            wait_for(lambda: any('PINE-27 信任后才发送' in call['prompt'] for call in fixture.mock.calls), 18)
+            expect(box).to_have_value('')
+            assert not errors
+            br.close()
+    finally:
+        fixture.close()
+
+
 def test_meter_sidebar_quota_and_terminal_panel(lab):
     p = lab.api("projects", "POST", {"path": str(lab.root)})["project"]["id"]
     cid = new(lab, "计量验收", p)
@@ -488,9 +633,10 @@ def test_terminal_hidden_send_busy_queue_and_native_prompts(lab):
             expect(panel).to_have_count(0)
             queued = "RECALL_MARKER 提前发送\n中文第二行"
             box.fill(queued)
-            send.click()  # A single click both reveals the terminal and delivers the raw draft.
-            expect(tab).to_have_attribute("aria-selected", "true")
+            send.click()
+            expect(tab).to_have_attribute("aria-selected", "false")
             expect(box).to_have_value("")
+            tab.click()
             expect(panel.locator(".xterm-rows")).to_contain_text("Queued", timeout=10000)
             assert not lab.api("runs")["runs"] and lab.api(term)["lease"] == lease
             gate.set()
@@ -502,7 +648,7 @@ def test_terminal_hidden_send_busy_queue_and_native_prompts(lab):
             ready("false")
             box.fill("DO NOT SELECT MODEL"); send.click()
             expect(box).to_have_value("DO NOT SELECT MODEL")
-            expect(pg.locator(".toast")).to_contain_text("先处理右侧终端")
+            expect(pg.locator(".toast")).to_contain_text(re.compile("终端在等你确认|先处理右侧终端"))
             lab.api(endpoint + "/input", "POST", {"text": "\x1b"})
             ready()
             box.fill("PERMISSION_QA_WRITE=not-approved.txt"); send.click()
@@ -510,7 +656,7 @@ def test_terminal_hidden_send_busy_queue_and_native_prompts(lab):
             ready("false")
             box.fill("DO NOT APPROVE FILE"); send.click()
             expect(box).to_have_value("DO NOT APPROVE FILE")
-            expect(pg.locator(".toast")).to_contain_text("先处理右侧终端")
+            expect(pg.locator(".toast")).to_contain_text(re.compile("终端在等你确认|先处理右侧终端"))
             assert not (cwd / "not-approved.txt").exists()
             assert not any("DO NOT" in c["prompt"] for c in lab.mock.calls)
             lab.api(endpoint + "/input", "POST", {"text": "\x1b"})
@@ -820,7 +966,7 @@ def test_terminal_live_controls_and_saved_attachment_preview(lab):
             pg.keyboard.press("Escape")
             queued = next(c for c in lab.mock.calls if "terminal native image" in c["prompt"] and c.get("attachment_types") == ["image/png"])
             assert "sonnet" in queued["model"]
-            # The native 2.1.346 queue retains the prior effort. Check max on a fresh turn.
+            # Native queues can retain the prior effort. Check max on a fresh turn.
             wait_for(lambda: lab.api(term)["status"] == "idle", 12)
             box.fill("RECALL_MARKER after idle"); send.click()
             expect(pg.locator("article.fromClaude").last).to_contain_text("记得：PINE-27。", timeout=15000)
