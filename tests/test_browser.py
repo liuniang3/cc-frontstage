@@ -145,7 +145,6 @@ def test_browser_workflows(tmp_path):
             expect(pg.locator(".crumb b")).to_have_text("样本验收")
             pg.get_by_role("button", name="连接待设置").click()
             pg.get_by_role("button", name="退出工作台", exact=True).click()
-            pg.get_by_role("button", name="确认退出").click()
             expect(pg.get_by_role("heading", name="工作台已退出")).to_be_visible()
             assert not errors, errors
             assert all(

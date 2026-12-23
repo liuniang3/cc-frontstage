@@ -18,6 +18,7 @@ from store import uid
 INPUT_STATUS = {"idle", "busy", "running", "working"}
 WAIT_STATUS = {"waiting", "waiting_for_input", "needs_attention", "blocked"}
 ACTIVE_STATUS = (INPUT_STATUS - {'idle'}) | WAIT_STATUS
+TERMINAL_EXIT_SECONDS = 6
 # Some startup and login pickers appear before Claude writes a registration.
 ANSI = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]")
 STARTUP_PICKER = re.compile(r"(?:trust this (?:repository|folder)|is this a project you|"
@@ -160,10 +161,6 @@ class Console:
         self.id = uid()
         self.mode = mode
         self.lock = threading.RLock()
-        self.options = deque()
-        self.option_sent = None
-        self.prompt_empty = True
-        self.option_changed = threading.Condition(self.lock)
         self.stop_lock = threading.Lock()
         self.finish_lock = threading.Lock()
         self.view_cond = threading.Condition()
@@ -185,6 +182,9 @@ class Console:
         self.last_use = self.last_view = time.monotonic()
         self.manual_edit = False
         self.retiring = False
+        self.restart = False
+        self.restart_after = 0
+        self.relaunch = False
         self.closed = threading.Event()
         self.buffer = deque()
         self.rev = self.size = 0
@@ -231,8 +231,6 @@ class Console:
                                 self.screen_tail = ""
                         else:
                             self.picker = self.picker or bool(PICKER.search(self.screen_tail))
-                        if self.option_sent or self.options:
-                            self._observe_option(protocol)
                         self.control_tail = protocol[-15:]
                         data = data[-131072:]
                         self.rev += 1
@@ -247,56 +245,78 @@ class Console:
         except (OSError, RuntimeError, EOFError):
             pass
         finally:
-            self.stop()
+            try:
+                if not self.stop():
+                    return
+            except (Problem, OSError, subprocess.SubprocessError):
+                return  # Preserve ownership when the process has not exited.
             on_end(self)
             with self.lock:
                 self.pty = None
 
-    def stop(self, graceful=False):
+    def active(self):
+        with self.lock:
+            return not (self.finished or self.retiring) and self._active()
+
+    def _active(self):
+        return (self.manual_edit or self.picker or self.startup_picker or self.view.get('background', 0)
+                or self.view['status'] in ACTIVE_STATUS or time.monotonic() - self.submitted_at < .75)
+
+    def stop(self, *, graceful=False, force=True, restart=False):
         with self.stop_lock:
+            if graceful and force and self.mode != 'attach':
+                # Explicit close can follow a just-completed slash command
+                # before the journal monitor has observed the idle prompt.
+                until = time.monotonic() + .9
+                while time.monotonic() < until:
+                    with self.lock:
+                        if (self.finished or self.manual_edit or self.picker or self.startup_picker or self.view.get('background') or
+                                self.view['status'] in WAIT_STATUS or not self._active()):
+                            break
+                    time.sleep(.05)
             with self.lock:
                 if self.finished:
-                    return
-                running = self.pty.isalive()
-                request_exit = running and graceful and self.mode != "attach" and self.view["status"] == "idle" and self.bracketed
-            if request_exit:
-                # The native empty-prompt exit shortcut asks for a second Ctrl+D.
-                # Let it flush its journals and cost-state before releasing the writer.
-                for _ in range(2):
-                    with self.lock:
-                        if not alive(self.pid):
-                            break
-                        try:
+                    return True
+                if not alive(self.pid):
+                    self.finished = True
+                    return True
+                reg = registration(self.writer_pid) if graceful else None
+                idle = (self.mode != 'attach' and self.bracketed and not self._active() and
+                        reg and reg['status'] == 'idle')
+                if not idle and not force:
+                    return False
+                self.retiring = True
+                self.relaunch = restart
+            try:
+                if idle:
+                    # Native Ctrl+D twice on a clean prompt flushes journals and cost-state.
+                    for _ in range(2):
+                        with self.lock:
+                            if not self.pty.isalive():
+                                break
+                            if (current := registration(self.writer_pid)) and current["status"] != "idle":
+                                break
                             self.pty.write("\x04")
-                        except (OSError, RuntimeError):
-                            break
-                    time.sleep(.22)
-                deadline = time.monotonic() + 2
-                while alive(self.pid) and time.monotonic() < deadline:
-                    time.sleep(.04)
-                running = alive(self.pid)
-            if running:
-                exe = os.path.join(os.environ["SystemRoot"], "System32", "taskkill.exe")
-                # An attached client is a viewer of an *existing* worker. Never terminate that worker.
-                subprocess.run(
-                    [
-                        exe,
-                        "/PID",
-                        str(self.pid),
-                        *(["/T"] if self.mode != "attach" else []),
-                        "/F",
-                    ],
-                    creationflags=HIDDEN,
-                    capture_output=True,
-                    timeout=8,
-                )
-            with self.lock:
-                deadline = time.monotonic() + 3
-                while alive(self.pid) and time.monotonic() < deadline:
-                    time.sleep(0.05)
-                if alive(self.pid):
-                    raise Problem("原生终端尚未退出，已保持写入锁定。", 409)
-                self.finished = True
+                        time.sleep(.3)
+                    deadline = time.monotonic() + TERMINAL_EXIT_SECONDS
+                    while alive(self.pid) and time.monotonic() < deadline:
+                        time.sleep(.05)
+                elif force:
+                    exe = os.path.join(os.environ["SystemRoot"], "System32", "taskkill.exe")
+                    # An attached client is a viewer. Never terminate its external worker.
+                    subprocess.run([exe, "/PID", str(self.pid), *(["/T"] if self.mode != "attach" else []), "/F"],
+                                   creationflags=HIDDEN, capture_output=True, timeout=5)
+                    deadline = time.monotonic() + 2
+                    while alive(self.pid) and time.monotonic() < deadline:
+                        time.sleep(.05)
+                with self.lock:
+                    self.finished = not alive(self.pid)
+                    return self.finished
+            finally:
+                with self.lock:
+                    if not self.finished:
+                        self.retiring = self.relaunch = False
+                        self.last_use = time.monotonic()
 
     def update_view(self, changes=(), **state):
         with self.view_cond:
@@ -329,85 +349,11 @@ class Console:
                 raise Problem("原生终端已退出或切换会话。", 409)
             raise Problem("原生终端仍在启动，草稿已保留。", 409)
 
-    def try_idle_exit(self, now, idle_for, view_for):
-        """Only send the native exit shortcut to an empty, idle editor."""
+    def try_idle_exit(self, now, idle_for=0, view_for=0, *, restart=False):
         with self.lock:
-            if (self.mode == "attach" or self.finished or self.retiring or self.manual_edit or
-                    self.options or self.option_sent or self.picker or not self.bracketed or
-                    self.view['status'] != 'idle' or self.view['sessionChanged'] or self.view['background'] or
-                    now - self.last_use < idle_for or now - self.last_view < view_for):
-                return
-            r = registration(self.writer_pid)
-            if not r or r['native'] != self.native or r['status'] != 'idle':
-                return
-            self.retiring = True
-        try:
-            for _ in range(2):
-                with self.lock:
-                    if self.finished or not self.pty.isalive():
-                        return
-                    r = registration(self.writer_pid)
-                    if not r or r['native'] != self.native or r['status'] != 'idle':
-                        return
-                    self.pty.write("\x04")
-                if self.monitor_end.wait(.25):
-                    return
-            self.monitor_end.wait(1.5)
-        except (OSError, RuntimeError):
-            pass
-        finally:
-            with self.lock:
-                self.retiring = False
-                self.last_use = time.monotonic()
-
-    def queue_option(self, command):
-        with self.lock:
-            if self.finished or self.retiring:
-                raise Problem("终端已退出。", 409)
-            self.options.append(command)
-            self.advance_options()
-
-    def _observe_option(self, data):
-        # ConPTY puts the caret after the two-column prompt when Claude clears
-        # its editor. Ignore spinner redraws until we've seen the command echo.
-        if self.option_sent and self.option_sent[0]:
-            name, idle_at = self.option_sent
-            _, echo, data = data.partition(name)
-            if not echo:
-                return
-            self.option_sent = ("", idle_at)
-        positions = re.findall(r"\x1b\[\d+;(\d+)H", data)
-        if positions:
-            self.prompt_empty = positions[-1] == "3"
-
-    def advance_options(self):
-        """One native settings command at a time; never drive a TUI choice."""
-        with self.lock:
-            if self.finished or not (self.options or self.option_sent):
+            if (self.retiring or now - self.last_use < idle_for or now - self.last_view < view_for):
                 return False
-            reg = registration(self.writer_pid)
-            if reg and reg["native"] != self.native:
-                self.options.clear()
-                self.option_sent = None
-                self.option_changed.notify_all()
-                return False
-            if not self.prompt_empty or not self.bracketed or not reg or reg["status"] not in INPUT_STATUS:
-                return bool(self.options)
-            if self.option_sent:
-                # Idle /model may first repaint an empty line, then open a
-                # confirmation. Wait for a fresh idle registration in this case.
-                _, idle_at = self.option_sent
-                if idle_at is not None and (reg["status"] != "idle" or reg["statusAt"] == idle_at):
-                    return bool(self.options)
-                self.option_sent = None
-                self.option_changed.notify_all()
-            if self.options:
-                command = self.options.popleft()
-                self._paste(command, reg)
-                idle_model = reg["status"] == "idle" and command.startswith("/model ")
-                self.option_sent = (command.split()[0], reg["statusAt"] if idle_model else None)
-                self.prompt_empty = False
-            return bool(self.options)
+        return self.stop(graceful=True, force=False, restart=restart)
 
     def _paste(self, text, reg):
         self.pty.write("\x1b[200~" + text + "\x1b[201~\r")
@@ -426,15 +372,15 @@ class Console:
         if re.search(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f]", text):
             raise Problem("这段文字包含终端控制键。")
         with self.lock:
-            if self.option_sent or self.options:
-                if not self.option_changed.wait_for(lambda: not self.options and not self.option_sent, 1):
-                    raise Problem("请先处理右侧终端的提示。", 409)
             r = registration(self.writer_pid)
             if self.finished or self.retiring or not r or r["native"] != self.native:
                 raise Problem("终端已退出或切换会话。", 409)
             # The 2.1.337 editor stays open during work and owns its queue.
             # Its registration marks native menus and approvals as waiting.
-            if idle_only and r["status"] != "idle": raise Problem("Codex 回报等终端空闲后送入。",409)
+            if idle_only and (r["status"] != "idle" or self._active()):
+                raise Problem("Codex 回报等终端空闲后送入。", 409)
+            if self.manual_edit:
+                raise Problem("终端里有未发送的草稿，请先处理。", 409)
             if not self.bracketed or self.picker or r["status"] not in INPUT_STATUS:
                 raise Problem("请先处理右侧终端的提示。" if r["status"] != "starting" else "终端正在启动。", 409)
             # Bracketed paste preserves the entered Unicode and newlines. A
@@ -443,7 +389,7 @@ class Console:
 
     def interrupt(self):
         with self.lock:
-            if not self.finished:
+            if not self.finished and not self.retiring:
                 self.last_use = time.monotonic()
                 self.interrupted = True
                 self.pty.write("\x1b")
@@ -477,11 +423,16 @@ class Console:
                 and isinstance(data["text"], str)
                 and 0 < len(data["text"]) <= 16384
             ):
-                self.last_use = time.monotonic()
-                # A manually edited TUI may contain an unsent draft.
-                if self.view['inputReady']:
-                    self.manual_edit = data['text'] != '\r'
-                self.pty.write(data["text"])
+                text = data["text"]
+                # xterm terminal reports are not keystrokes or drafts.
+                if not re.fullmatch(r"(?:\x1b\[(?:\d+;\d+R|[IO]|[?>]?[\d;]*c))+", text):
+                    self.last_use = time.monotonic()
+                    if text in ("\r", "\x03") and (self.manual_edit or self.view['inputReady']):
+                        self.manual_edit = False
+                        self.submitted_at = self.last_use
+                    elif self.view['inputReady'] and (text.isprintable() or text in ("\t", "\x1b[A") or "\x1b[200~" in text):
+                        self.manual_edit = True
+                self.pty.write(text)
             elif set(data) == {"cols", "rows"}:
                 self.pty.set_size(*dimensions(data))
                 self.dims = dict(data)

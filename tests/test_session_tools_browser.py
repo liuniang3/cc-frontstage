@@ -87,6 +87,7 @@ def test_default_idle_terminal_retires_and_resumes_same_native_session(tmp_path,
     from offline_lab import Lab
     from service import Desk
     from test_turn_recovery import wait_for
+    from update_install import idle as allow_update
 
     # Exercise the production timer against the official CLI with a short clock
     # window. The browser test above separately uses the packaged HTTP entry point.
@@ -106,6 +107,8 @@ def test_default_idle_terminal_retires_and_resumes_same_native_session(tmp_path,
         first = desk.conversation_turn(cid, {'text':'PINE-27 记住上下文'})['terminal']
         original = desk.terminal_lease(cid,first)
         wait_for(lambda: desk.detail(cid)['messages'] and desk.detail(cid)['messages'][-1]['state']=='done', 15)
+        wait_for(lambda: not desk.has_activity(), 5)
+        allow_update(desk)
         assert original.closed.wait(10)
         assert desk.detail(cid)['nativeId'] == original.native
         second = desk.conversation_turn(cid, {'text':'RECALL_MARKER'})['terminal']
@@ -152,6 +155,122 @@ def test_default_terminal_waits_for_native_directory_trust(tmp_path):
             wait_for(lambda: any('PINE-27 信任后才发送' in call['prompt'] for call in fixture.mock.calls), 18)
             expect(box).to_have_value('')
             assert not errors
+            br.close()
+    finally:
+        fixture.close()
+
+
+def test_terminal_idle_operations_and_parallel_exit(tmp_path):
+    import os
+    from offline_lab import Lab
+    from test_turn_recovery import wait_for
+
+    fixture = Lab(tmp_path, os.getenv('INKHARBOR_TEST_EXE'), conversation='terminal')
+    gate = fixture.mock.meter_continue = threading.Event()
+    try:
+        cwd = fixture.data / 'workspace'
+        (fixture.cfg / '.claude.json').write_text(json.dumps({'hasCompletedOnboarding':True,
+            'projects':{cwd.as_posix():{'hasTrustDialogAccepted':True}}}), 'utf-8')
+
+        def start(name, prompt):
+            cid = new(fixture, name)
+            chat = f'chats/{cid}'
+            lease = fixture.api(chat+'/turn','POST',{'text':prompt})['terminal']
+            return cid, chat, lease
+
+        def idle(cid, chat):
+            return wait_for(lambda: len(fixture.api(chat)['messages']) >= 2 and
+                            fixture.api(chat+'/terminal')['status']=='idle' and
+                            cid not in fixture.api('runs')['terminalActiveChats'], 16)
+
+        archived, chat, _ = start('归档前确认','LIVE_METER_QA')
+        wait_for(lambda: archived in fixture.api('runs')['terminalActiveChats'], 12)
+        from test_dsh_sessions import reject
+        reject(409, lambda: fixture.api('quit','POST',{}))
+        reject(409, lambda: fixture.api(chat,'DELETE',{}))
+        reject(409, lambda: fixture.api(chat,'PATCH',{'archived':True}))
+        assert fixture.api(chat+'/terminal')['kind'] == 'owned'
+        fixture.api(chat,'PATCH',{'archived':True,'stopActive':True})
+        assert fixture.api(chat)['archived'] and fixture.api(chat+'/terminal')['kind'] != 'owned'
+        gate.set()
+
+        cid, chat, lease = start('空闲可删除','PINE-27')
+        idle(cid, chat)
+        import psutil
+        sid = fixture.api(chat+'/identity')['id']
+        pid = next(int(reg.stem) for reg in (fixture.cfg/'sessions').glob('*.json')
+                   if sid in reg.read_text('utf-8'))
+        before = time.monotonic()
+        try:
+            fixture.api(chat,'DELETE',{})
+        except OSError as exc:
+            state = fixture.api(chat+'/terminal')
+            screen = fixture.api(f'{chat}/terminal/{lease}/poll','POST',{'after':0})['data']
+            processes = [(p.name(), p.status(), p.num_threads()) for p in psutil.Process(pid).children()] if psutil.pid_exists(pid) else []
+            raise AssertionError((state, time.monotonic()-before, psutil.pid_exists(pid), processes, screen[-650:])) from exc
+        reject(404, lambda: fixture.api(chat))
+        cid, chat, _ = start('空闲可归档','PINE-27')
+        idle(cid, chat)
+        fixture.api(chat,'PATCH',{'archived':True})
+        assert fixture.api(chat)['archived'] and fixture.api(chat+'/terminal')['kind'] != 'owned'
+        idle_terms = [start(f'闲置终端 {n}','PINE-27') for n in range(4)]
+        for cid, chat, _ in idle_terms:
+            idle(cid, chat)
+        with sync_playwright() as pw:
+            br = browser(pw); pg, errors = window(br, fixture)
+            btn(pg,'连接与设置').click()
+            pg.route('**/api/updates/check', lambda req: req.fulfill(json={
+                'available':True,'installable':True,'latest':'1.14.1','size':900}))
+            setup = pg.get_by_role('dialog', name='连接与设置')
+            btn(setup,'检查更新').click()
+            expect(btn(setup,'下载并安装 v1.14.1')).to_be_enabled()
+            started = time.monotonic()
+            with pg.expect_response('**/api/quit') as done:
+                btn(setup,'退出工作台').click()
+            assert done.value.status == 200 and done.value.request.post_data_json == {}
+            assert pg.get_by_role('dialog',name='退出本机工作台？').count()==0
+            assert fixture.proc.wait(timeout=9)==0
+            assert time.monotonic() - started < 9
+            assert not errors
+            br.close()
+    finally:
+        gate.set()
+        fixture.close()
+
+
+def test_terminal_reopens_on_cc_switch_route_change(tmp_path):
+    import os
+    import sqlite3
+    from offline_lab import Lab
+    from test_turn_recovery import wait_for
+
+    fixture = Lab(tmp_path, os.getenv('INKHARBOR_TEST_EXE'), conversation='terminal')
+    try:
+        cwd = fixture.data / 'workspace'
+        settings = {'hasCompletedOnboarding':True, 'projects':{cwd.as_posix():{'hasTrustDialogAccepted':True}}}
+        (fixture.cfg / '.claude.json').write_text(json.dumps(settings), 'utf-8')
+        cid = new(fixture,'切换供应商')
+        chat = f'chats/{cid}'
+        with sync_playwright() as pw:
+            br = browser(pw); pg, errors = window(br, fixture)
+            btn(pg,'切换供应商').click()
+            box = pg.get_by_role('textbox', name='消息', exact=True)
+            box.fill('PINE-27'); btn(pg,'发送').click()
+            wait_for(lambda: len(fixture.api(chat)['messages']) >= 2 and fixture.api(chat+'/terminal')['status']=='idle', 16)
+            old = fixture.api(chat+'/terminal')['lease']
+            native = fixture.api(chat+'/identity')['id']
+            route = fixture.api('health')['routeId']
+            with sqlite3.connect(fixture.cc/'cc-switch.db') as db:
+                db.execute("update providers set id='second-fixture', name='第二个模拟供应商'")
+            (fixture.cc/'settings.json').write_text(json.dumps({'currentProviderClaude':'second-fixture'}), 'utf-8')
+            assert fixture.api('health')['routeId'] != route
+            btn(pg,'关闭会话详情').click()
+            box.fill('RECALL_MARKER'); btn(pg,'发送到原生终端').click()
+            expect(pg.get_by_text('记得：PINE-27。', exact=True)).to_be_visible(timeout=20000)
+            assert fixture.api(chat+'/terminal')['lease'] != old and fixture.api(chat+'/identity')['id']==native
+            assert fixture.api(chat)['lastRoute'] == fixture.api('health')['routeId']
+            assert len([c for c in fixture.mock.calls if c['tools'] and c['prompt'].endswith('RECALL_MARKER')]) == 1
+            assert pg.get_by_role('region', name='原生终端').count()==0 and not errors
             br.close()
     finally:
         fixture.close()
@@ -928,8 +1047,11 @@ def test_terminal_live_controls_and_saved_attachment_preview(lab):
     import base64
 
     cwd = lab.data / "workspace"
+    lab.mock.fixture_root = lab.data
     (lab.cfg / ".claude.json").write_text(json.dumps({"hasCompletedOnboarding": True,
         "projects": {cwd.as_posix(): {"hasTrustDialogAccepted": True}}}), "utf-8")
+    settings = lab.cfg / "settings.json"
+    original = settings.read_bytes()
     gate = lab.mock.meter_continue = threading.Event()
     cid = new(lab, "终端选项和图片")
     term = f"chats/{cid}/terminal"
@@ -947,16 +1069,15 @@ def test_terminal_live_controls_and_saved_attachment_preview(lab):
             from test_turn_recovery import wait_for
             wait_for(lambda: any("LIVE_METER_QA" in call["prompt"] for call in lab.mock.calls), 12)
             pg.get_by_label("模型", exact=True).select_option("sonnet")
-            expect(pg.locator(".composerOptionNote")).to_contain_text("原生 /model 会同时设为 Claude Code 新会话的默认模型")
+            expect(pg.locator(".composerOptionNote")).to_contain_text("本轮结束后生效")
             pg.get_by_label("思考深度", exact=True).select_option("max")
-            expect(pg.locator(".composerOptionNote")).to_contain_text("运行中已排队的消息可能仍按原思考深度")
             pg.get_by_label("工具权限", exact=True).select_option("acceptEdits")
-            expect(pg.locator(".composerOptionNote")).to_contain_text("所选权限下次连接终端生效")
             pg.get_by_label("选择图片或文件").set_input_files({"name": "终端 队列图.png", "mimeType": "image/png", "buffer": base64.b64decode(PNG)})
             box.fill("ATTACH_WIRE_QA terminal native image"); send.click()
-            expect(box).to_have_value("")
+            expect(pg.get_by_text("终端重连后发送这条消息。",exact=False)).to_be_visible()
+            expect(box).to_have_value("ATTACH_WIRE_QA terminal native image")
             assert lab.api(term)["lease"] == lease and not lab.api("runs")["runs"]
-            expect(pg.locator("article.fromUser").last).to_contain_text("已送至 CLI · 排队中", timeout=12000)
+            assert not any("terminal native image" in c["prompt"] for c in lab.mock.calls)
             gate.set()
             expect(pg.locator("article.fromClaude").last.get_by_text("已收到原生附件验收请求。", exact=True)).to_be_visible(timeout=17000)
             thumb = btn(pg.locator("article.fromUser").last, "预览图片：终端 队列图.png")
@@ -965,18 +1086,21 @@ def test_terminal_live_controls_and_saved_attachment_preview(lab):
             expect(viewer.get_by_role("img", name="终端 队列图.png")).to_be_visible()
             pg.keyboard.press("Escape")
             queued = next(c for c in lab.mock.calls if "terminal native image" in c["prompt"] and c.get("attachment_types") == ["image/png"])
-            assert "sonnet" in queued["model"]
-            # Native queues can retain the prior effort. Check max on a fresh turn.
+            assert "sonnet" in queued["model"] and queued["effort"] == "max"
+            expect(box).to_have_value("")
+            assert lab.api(term)["lease"] != lease and settings.read_bytes() == original
+            assert sum(c.get("attachment_types") == ["image/png"] for c in lab.mock.calls if "terminal native image" in c["prompt"]) == 1
+            box.fill("PERMISSION_QA_WRITE=next-permission.txt"); send.click()
+            wait_for(lambda: (cwd / "next-permission.txt").exists(), 15)
+            expect(pg.get_by_text("终端在等你确认", exact=False)).to_have_count(0)
             wait_for(lambda: lab.api(term)["status"] == "idle", 12)
             box.fill("RECALL_MARKER after idle"); send.click()
             expect(pg.locator("article.fromClaude").last).to_contain_text("记得：PINE-27。", timeout=15000)
             fresh = next(c for c in lab.mock.calls if c["prompt"].endswith("RECALL_MARKER after idle") and c["tools"])
             assert "sonnet" in fresh["model"] and fresh["effort"] == "max"
-            assert json.loads((lab.cfg / "settings.json").read_bytes()).get("model") == "sonnet"
+            assert settings.read_bytes() == original
             wait_for(lambda: lab.api(term)["status"] == "idle", 12)
             expect(btn(pg, "停止")).to_have_count(0)
-            pg.get_by_label("模型", exact=True).select_option("opus")
-            expect(pg.locator(".composerOptionNote")).to_contain_text("请在原生终端里确认切换")
             btn(pg, "结束终端连接").click()
             expect(btn(pg, "发送")).to_be_visible(timeout=15000)
             btn(pg, "预览图片：终端 队列图.png").click()

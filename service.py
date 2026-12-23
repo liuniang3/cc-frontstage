@@ -51,6 +51,7 @@ PRINT_IDLE_SECONDS = 3
 TERMINAL_IDLE_SECONDS = 300
 TERMINAL_IDLE_POOL = 4
 TERMINAL_VIEW_GRACE = 30
+TERMINAL_SHUTDOWN_SECONDS = 9
 
 
 class Job:
@@ -375,12 +376,13 @@ class Desk:
             if self.closing:
                 return {"rev": rev, "codexPending": {}, "codexFocus": {}, "runs": [], "terminalChats": []}
             return {"rev": rev, "codexPending":self.codex.pending_counts(), "codexFocus":{r["chat"]:r["focus"] for r in self.codex.db.get("select chat,focus from cx_chats where enabled and focus>0")}, "runs": [j.index() for j in self.active.values()],
+                    "terminalActiveChats": [t.chat for t in self.terminals.values() if not t.released and t.active()],
                     "terminalRunningChats": [t.chat for t in self.terminals.values() if not t.released and not t.view['sessionChanged'] and t.view['status'] in ACTIVE_STATUS],
                     "terminalChats": [t.chat for t in self.terminals.values() if not t.released]}
 
     def has_activity(self):
         with self.lock:
-            return bool(self.active or any(not t.released for t in self.terminals.values()) or self.codex.work.busy())
+            return bool(self.active or any(not t.released and t.active() for t in self.terminals.values()) or self.codex.work.busy())
 
     def writer(self, cid, native):
         # Call under the desk lock, including the check/reservation at launch.
@@ -555,6 +557,8 @@ class Desk:
                                       track_outputs=access != "plan")
             term = Console(cid, route, [*self.cmd, *args], folder, mode, data)
             term.native, term.journal = native, journal
+            term.selection = (model, effort, access)
+            term.next_route = route
             term.writer_pid = ext["pid"] if ext else term.pid
             self.terminals[cid] = term
             self.index_changed()
@@ -564,15 +568,14 @@ class Desk:
             return {"lease": term.id, "mode": mode}
 
     def _terminal_tick(self, t, closing=False):
-        pending = not closing and t.advance_options()
         reg = registration(t.writer_pid)
         switched = bool(reg and reg["native"] != t.native)
-        status = reg["status"] if reg and not switched else "idle" if switched else "starting"
+        status = reg["status"] if reg else "starting"
         if status in INPUT_STATUS:
             t.startup_picker = False
         if (t.picker or (t.startup_picker and status == 'starting')) and not switched and status not in WAIT_STATUS:
             status = "waiting"
-        if status == "idle" and not switched and (reg["statusAt"] == t.submitted_status
+        if status == "idle" and (reg["statusAt"] == t.submitted_status
                     and time.monotonic() - t.submitted_at < .75):
             status = "busy"
         # Drain the original file even on /clear; don't mislabel the new session
@@ -580,10 +583,12 @@ class Desk:
         turns = t.journal.poll(status, closing=closing or switched, interrupted=t.interrupted)
         changes = self.store.save_terminal(t.chat, t.native, t.route, turns) if turns else ()
         if changes: self.codex.decorate(t.chat,changes)
-        was_active = not t.view['sessionChanged'] and t.view['status'] in ACTIVE_STATUS
-        t.update_view(changes, status=status, sessionChanged=switched, pendingOptions=pending, inputReady=not switched and t.bracketed and status in INPUT_STATUS,
-                      background=0 if switched else t.journal.background_count, done=closing)
-        if not closing and was_active != (not switched and status in ACTIVE_STATUS):
+        t.update_view(changes, status=status, sessionChanged=switched, pendingOptions=t.restart,
+                      inputReady=not switched and not t.retiring and t.bracketed and status in INPUT_STATUS,
+                      background=t.journal.background_count, done=closing)
+        active = not closing and t.active()
+        if active != getattr(t, 'reported_active', False):
+            t.reported_active = active
             self.index_changed()
         if changes:
             for _ in range(t.journal.completed):
@@ -595,6 +600,11 @@ class Desk:
             if t.view['status'] != 'idle':
                 continue
             now = time.monotonic()
+            if t.restart:
+                if now >= t.restart_after:
+                    t.try_idle_exit(now, restart=True)
+                    t.restart_after = max(t.restart_after, time.monotonic() + .5)
+                continue
             if now - t.last_view < TERMINAL_VIEW_GRACE or now - t.last_use < TERMINAL_VIEW_GRACE:
                 continue
             with self.lock:
@@ -618,8 +628,39 @@ class Desk:
                 t.staged.clear()
             with self.lock:
                 t.released = True
-                t.closed.set()
-                self.index_changed()
+                try:
+                    if t.relaunch and t.restart and not self.closing and not self.store.chat(t.chat)['archived']:
+                        self.start_terminal(t.chat, t.dims)
+                except Problem as exc:
+                    t.update_view(restartError=str(exc))
+                finally:
+                    t.closed.set()
+                    self.index_changed()
+
+    def close_terminal(self, t, *, force=False):
+        t.restart = False
+        if not t.stop(graceful=True, force=force or t.mode == 'attach'):
+            raise Problem("原生终端尚未正常退出，请在终端里处理后重试。", 409)
+        if not t.closed.wait(4):
+            raise Problem("原生终端已退出，正在同步会话，请稍后重试。", 409)
+
+    @staticmethod
+    def terminal_selection(chat):
+        return chat['model'], chat['effort'], chat['access'] or 'manual'
+
+    def terminal_restart(self, t, chat, *, check_route=False):
+        if t.mode == 'attach' or t.view['sessionChanged']:
+            return False
+        if check_route:
+            t.next_route = self.guard.check()['routeId']
+        pending = t.selection != self.terminal_selection(chat) or t.next_route != t.route
+        with t.lock:
+            if not pending and not t.retiring:
+                t.restart = False
+            elif pending and not t.restart:
+                t.restart = True
+                t.restart_after = time.monotonic() + .3  # Coalesce adjacent toolbar changes.
+        return t.restart or t.retiring
 
     def _stage_terminal(self, t, data):
         try:
@@ -749,17 +790,28 @@ class Desk:
         stop_active = data.pop("stopActive", False)
         if type(stop_active) is not bool or (stop_active and data.get("archived") is not True):
             raise Problem("无效的归档确认。")
-        job = None
-        with self.lock:
-            running = self.active.get(cid)
-            if running and data.get("archived") is True and not stop_active:
-                raise Problem("这段会话正在生成，请明确确认停止并归档。", 409)
+        if data.get("archived") is not True:
             self.store.update_chat(cid, data)
-            if running and data.get("archived") is True:
-                job = running
-                job.stop("archive")
-        if job:
-            job.done.wait(7)  # _run publishes the terminal state under this desk lock.
+            return
+        with self.codex.lock(cid):
+            with self.lock:
+                self.store.chat(cid)
+                job = self.active.get(cid)
+                term = self.terminals.get(cid)
+                if term and term.released:
+                    term = None
+                if not stop_active and (job or term and term.active()):
+                    raise Problem("这段会话仍有任务或终端输入，请确认停止并归档。", 409)
+                if job:
+                    job.stop("archive")
+                if term:
+                    term.restart = False
+            if term:
+                self.close_terminal(term, force=stop_active)
+            with self.lock:
+                self.store.update_chat(cid, data)
+            if job:
+                job.done.wait(7)
 
     def context(self, cid):
         chat = self.store.chat(cid)
@@ -772,21 +824,25 @@ class Desk:
         return self.store.preference('conversationMode') != 'print'
 
     def conversation_turn(self, cid, data, *, report=None):
+        with self.codex.lock(cid):
+            return self._conversation_turn(cid, data, report=report)
+
+    def _conversation_turn(self, cid, data, *, report):
         text = data.get('text', '')
         started = False
         with self.lock:
+            if self.closing:
+                raise Problem("工作台正在退出。", 409)
             chat = self.store.chat(cid)
             owner = self.writer(cid, chat['native'])
-            if isinstance(owner, Job) or (not owner and not self.uses_terminal()):
-                use_print = True
-            else:
-                use_print = False
+            use_print = isinstance(owner, Job) or (not owner and not self.uses_terminal())
+            if not use_print:
                 if owner and owner.chat != cid:
                     raise Problem('此原生会话正在使用。', 409)
                 if not isinstance(text, str) or not (text.strip() or data.get('files')):
                     raise Problem('请先输入消息或添加材料。')
                 if not owner:
-                    lease = self.start_terminal(cid, {k: data[k] for k in ('model', 'effort', 'access') if k in data})
+                    self.start_terminal(cid, {k: data[k] for k in ('model', 'effort', 'access') if k in data})
                     owner = self.terminals[cid]
                     started = True
                     if owner.mode != 'attach':
@@ -794,23 +850,29 @@ class Desk:
                             if key in data:
                                 self.store.save_model_option(cid, key, data[key])
                 else:
-                    lease = {'lease': owner.id}
+                    if self.terminal_restart(owner, chat, check_route=True) or owner.retiring:
+                        if report:
+                            raise Problem("原生终端正在等待更新连接。", 409)
+                        with owner.lock:
+                            # Sending can race with retirement of a hidden idle
+                            # connection. Keep the relay alive for the draft.
+                            if owner.retiring:
+                                owner.restart = owner.relaunch = True
+                        return {'terminal': owner.id, 'awaitingRestart': True}
                 with owner.lock:
                     owner.last_use = time.monotonic()
         if use_print:
             return {'run': self._submit(cid, data, report) if report else self.submit(cid, data)}
-        if owner.retiring and owner.closed.wait(2.5):
-            return self.conversation_turn(cid, data, report=report)
         try:
             owner.wait_for_input()
         except Problem:
             if started and not report and owner.view['status'] in WAIT_STATUS:
-                return {'terminal': lease['lease'], 'awaitingInput': True}
+                return {'terminal': owner.id, 'awaitingInput': True}
             raise
         sent = self.terminal_send(owner, data, report=report, idle_only=bool(report))
         if chat['archived']:
             self.store.update_chat(cid, {'archived':False})
-        return {'terminal': lease['lease'], **sent}
+        return {'terminal': owner.id, **sent}
 
     def detail(self, cid):
         with self.lock:
@@ -917,23 +979,14 @@ class Desk:
                     return saved
             else:
                 self.store.save_model_option(cid, key, value)
-        if not owner or owner.chat != cid:
-            return {"applied": "next", **saved}
-        if isinstance(owner, Job):
-            return {"applied": owner.change_option(key, value, native_mode), **saved}
-        # /model and /effort are the native commands. They may show a confirmation;
-        # never press another key on behalf of a settings selection. There is no
-        # native command that selects all possible TUI permission modes by name.
-        if key == "access" and value != "plan":
-            return {"applied": "reconnect", **saved}
-        command = "/plan" if key == "access" else f"/{key} {value}"
-        try:
-            owner.queue_option(command)
-        except Problem:
-            if key == "access":
-                return {"applied": "reconnect", **saved}
-            raise
-        return {"applied": "terminal", **saved}
+            if not owner or owner.chat != cid:
+                return {"applied": "next", **saved}
+            if isinstance(owner, Console):
+                if owner.mode == 'attach' or owner.view['sessionChanged']:
+                    return {"applied": "reconnect", **saved}
+                pending = self.terminal_restart(owner, self.store.chat(cid))
+                return {"applied": "pending" if pending else "current", **saved}
+        return {"applied": owner.change_option(key, value, native_mode), **saved}
 
     def submit(self, cid, data):
         if not self.codex.db.enabled(cid): return self._submit(cid,data)
@@ -1072,12 +1125,23 @@ class Desk:
         j = self.job(rid)
         j.decide(key, decision, answers=answers)
 
-    def remove(self, cid):
-        with self.lock:
-            if self.writer(cid, self.store.chat(cid)["native"]):
-                raise Problem("请先停止此会话的任务或终端。", 409)
-            self.store.remove(cid)
-            self.terminals.pop(cid, None)
+    def remove(self, cid, *, force=False):
+        with self.codex.lock(cid):
+            with self.lock:
+                owner = self.writer(cid, self.store.chat(cid)["native"])
+                if owner and (owner.chat != cid or not force and (isinstance(owner, Job) or owner.active())):
+                    raise Problem("请先停止此会话的任务或终端。", 409)
+                if isinstance(owner, Console):
+                    owner.restart = False
+            if isinstance(owner, Job):
+                owner.stop("user")
+                if not owner.done.wait(7):
+                    raise Problem("会话仍在停止，请稍后重试。", 409)
+            elif owner:
+                self.close_terminal(owner, force=force)
+            with self.lock:
+                self.store.remove(cid)
+                self.terminals.pop(cid, None)
 
     def shutdown(self):
         with self.lock:
@@ -1085,16 +1149,24 @@ class Desk:
             self.index_changed()
             jobs = list(self.active.values())
             terms = [t for t in self.terminals.values() if not t.released]
+            for t in terms:
+                t.restart = False
         self.codex.shutdown()
         for j in jobs:
             j.stop("exit")
-        for t in terms:
+
+        def close(term):
             try:
-                t.stop(graceful=True)
-                self._terminal_done(t)
-            except Problem:
-                continue
-        deadline = time.monotonic() + 7
+                self.close_terminal(term, force=True)
+            except (Problem, OSError, subprocess.SubprocessError):
+                pass
+
+        deadline = time.monotonic() + TERMINAL_SHUTDOWN_SECONDS
+        workers = [threading.Thread(target=close, args=(t,), daemon=True) for t in terms]
+        for worker in workers:
+            worker.start()
+        for worker in workers:
+            worker.join(max(0, deadline - time.monotonic()))
         for j in jobs:
             j.done.wait(max(0, deadline - time.monotonic()))
 

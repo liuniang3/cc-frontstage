@@ -224,7 +224,11 @@ class Handler(BaseHTTPRequestHandler):
                 return self.reply(200,d.refresh_project(m[1]))
             m=re.fullmatch('/api/chats/'+UUID+'/terminal',p)
             if m and method=='GET':return self.reply(200,d.terminal_state(m[1]))
-            if m and method=='POST':return self.reply(201,d.start_terminal(m[1],self.body(2000)))
+            if m and method=='POST':
+                options = self.body(2000)
+                with d.codex.lock(m[1]):
+                    terminal = d.start_terminal(m[1], options)
+                return self.reply(201, terminal)
             m=re.fullmatch('/api/chats/'+UUID+'/terminal/'+UUID+'/(poll|input|close|snapshot|send|interrupt|material)',p)
             if m and method=='POST':
                 t = d.terminal_lease(m[1], m[2])
@@ -233,7 +237,9 @@ class Handler(BaseHTTPRequestHandler):
                 if op == 'snapshot' and type(data.get('after')) is int:
                     return self.reply(200, t.snapshot(data['after']))
                 if op == 'send':
-                    return self.reply(202, d.terminal_send(t, data))
+                    if data.get('text') == '/tasks' and not data.get('files'):
+                        return self.reply(202, d.terminal_send(t, data))
+                    return self.reply(202, d.conversation_turn(m[1], data))
                 if op == 'interrupt':
                     t.interrupt(); return self.reply(200, {'ok': True})
                 if op == 'material':
@@ -241,7 +247,9 @@ class Handler(BaseHTTPRequestHandler):
                 if m[3]=='poll' and set(data)=={'after'} and type(data['after'])==int and 0<=data['after']<=2**53:
                     return self.reply(200,t.poll(data['after']))
                 if m[3]=='close' and not data:
-                    t.stop(graceful=True); d._terminal_done(t);return self.reply(200,{'ok':True})
+                    with d.codex.lock(m[1]):
+                        d.close_terminal(t, force=True)
+                    return self.reply(200,{'ok':True})
                 if m[3]=='input':
                     t.input(data);return self.reply(200,{'ok':True})
                 raise Problem('终端操作无效。')
@@ -286,8 +294,10 @@ class Handler(BaseHTTPRequestHandler):
                     d.update_chat(cid, self.body())
                     return self.reply(200, {"ok": True})
                 if method == "DELETE":
-                    self.body()
-                    d.remove(cid)
+                    options = self.body()
+                    if options not in ({}, {"stop": True}):
+                        raise Problem("无效的删除请求。")
+                    d.remove(cid, force=options.get("stop") is True)
                     return self.reply(200, {"ok": True})
             m = re.fullmatch("/api/chats/" + UUID + "/(fork|identity)", p)
             if m:

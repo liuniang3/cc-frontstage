@@ -378,7 +378,7 @@ function App() {
     [sideCollapsed, setSideCollapsed] = useState(() => readSession("inkharbor-dsh-rail", false)),
     [detailsWidth, setDetailsWidth] = useState(() => readSession("inkharbor-details-width", null)),
     [terminalView, setTerminalView] = useState(null),
-    [pendingTerminalTurn, setPendingTerminalTurn] = useState(null),
+    [pendingTerminalTurns, setPendingTerminalTurns] = useState({}),
     [optionNotes, setOptionNotes] = useState({}),
     [runView, setRunView] = useState(null),
     [sideWidth, setSideWidth] = useState(() => readSession("inkharbor-dsh-width", 258)),
@@ -477,6 +477,7 @@ function App() {
   const busyIds = new Set(runs.map(run => run.chat));
   const runningIds = new Set([...runs.filter(run => run.phase === "generating").map(run => run.chat), ...(runIndex?.terminalRunningChats || [])]);
   const terminalChats = runIndex?.terminalChats ?? health?.terminalChats ?? [];
+  const terminalActiveChats = runIndex?.terminalActiveChats || [];
   const approvalQueue = runs.flatMap(run => (run.approvals || []).map(item => ({ ...item, run: run.id, chat: run.chat })))
     .sort((a, b) => a.at - b.at);
   const requestedApproval = !modal && (approvalQueue.find(item => item.id === approvalFocus) ||
@@ -525,7 +526,7 @@ function App() {
   if (active && cid) busyIds.add(cid);
   if (printGenerating && cid) runningIds.add(cid);
   const background = currentRun?.background || [];
-  const hasActivity = busyIds.size > 0 || terminalChats.length > 0;
+  const hasActivity = busyIds.size > 0 || terminalActiveChats.length > 0;
   const otherRuns = runs.filter(run => run.chat !== cid);
   // Until the initial session/project and its detail are restored there is no
   // stable draft target. Do not let an early Enter silently drop a turn.
@@ -533,6 +534,14 @@ function App() {
   const terminalBusy = !!cid && terminalChats.includes(cid);
   const nativeConversation = terminalBusy || (conversationMode === "terminal" && !active);
   const terminalLease = terminalBusy && detail?.id === cid ? detail.terminalLease : null;
+  const pendingTerminalTurn = pendingTerminalTurns[cid];
+  function saveTerminalTurn(id, entry) {
+    setPendingTerminalTurns(old => {
+      if (entry) return { ...old, [id]: entry };
+      if (!old[id]) return old;
+      const next = { ...old }; delete next[id]; return next;
+    });
+  }
   const nativeTerminal = terminalLease && terminalView?.lease === terminalLease ? terminalView : null;
   const terminalRunning = nativeTerminal && !nativeTerminal.sessionChanged &&
     ["busy", "running", "working", "waiting_for_input", "needs_attention", "blocked", "waiting"].includes(nativeTerminal.status);
@@ -817,6 +826,7 @@ function App() {
             }
           }
           if (r.done) {
+            if (r.restartError) notify(r.restartError);
             await Promise.allSettled([load(cid), listRefresh()]);
             break;
           }
@@ -828,7 +838,7 @@ function App() {
       }
     })();
     return () => ctl.abort();
-  }, [terminalBusy, terminalLease, cid, load, listRefresh]);
+  }, [terminalBusy, terminalLease, cid, load, listRefresh, notify]);
 
   function persistDetailsWidth(width) {
     setDetailsWidth(width);
@@ -913,7 +923,7 @@ function App() {
   const isCaption = e => !e.target.closest("button,a,input,[tabindex]");
   desktopHandler.current = cmd => {
     if (updating || picking || ["fullAccess", "confirmUpdate"].includes(modal)) return;
-    if (cmd === "quit") { M("quit"); return; }
+    if (cmd === "quit") { requestQuit(); return; }
     if (requestedApproval) return;
     if (cmd === "settings" || cmd === "updates") { M("setup"); MB(false); if (cmd === "updates") setUpdateFocus(v => v + 1); return; }
     if (busy.current) return;
@@ -1053,7 +1063,7 @@ function App() {
         setBaseAccess(result.access);
         D(old => old?.id === id ? { ...old, access: result.access } : old);
         if (active || terminalBusy) {
-          const text = { terminal: "已发送原生 /plan。", reconnect: "所选权限下次连接终端生效；当前可在终端按 Shift+Tab 切换。",
+          const text = { reconnect: "所选权限下次连接终端生效；当前可在终端按 Shift+Tab 切换。",
             live: "已将权限交给当前 CLI。", next: "权限在下一轮新建 CLI 进程时生效。" }[result.applied];
           setOptionNotes(old => ({ ...old, [id]: { key: "access", text } }));
         }
@@ -1074,7 +1084,7 @@ function App() {
   }
   function applyOption(key, value) {
     const id = cid;
-    if (!id || !(active || terminalBusy)) return;
+    if (!id) return;
     const field = { model: "模型", effort: "思考深度" }[key];
     const previous = optionWrites.current.get(id) || Promise.resolve();
     const note = text => setOptionNotes(old => ({ ...old, [id]: { key, text } }));
@@ -1082,12 +1092,9 @@ function App() {
     const change = previous.then(async () => {
       try {
         const { applied } = await api(`chats/${id}/options`, "POST", { key, value });
-        if (applied === "terminal" && key === "model") {
-          const confirm = !terminalRunning && detail?.messages?.some(m => m.role === "assistant");
-          note(`已发送原生 /model。${nativeModelNotice}${confirm ? "请在原生终端里确认切换。" : ""}`);
-        } else if (applied === "terminal") {
-          note(`已发送原生 /effort。${terminalRunning ? "运行中已排队的消息可能仍按原思考深度。" : ""}`);
-        } else if (applied === "live") note(`${field}将在下一次模型请求生效。`);
+        if (applied === "pending" || applied === "current") note("");
+        else if (applied === "reconnect") note(`${field}选择已保存，将在下次连接时生效。`);
+        else if (applied === "live") note(`${field}将在下一次模型请求生效。`);
         else note(`${field}在下一轮新建 CLI 进程时生效。`);
       } catch (e) {
         note(`${e.message} ${field}选择已保留。`);
@@ -1230,10 +1237,11 @@ function App() {
         W((old) => ({ ...old, [id]: old[src] || EMPTY }));
       }
       await optionWrites.current.get(id);
+      saveTerminalTurn(id, null);
       const result = await api("chats/" + id + "/turn", "POST", body);
-      if (result.awaitingInput) {
-        setPendingTerminalTurn({ chat: id, lease: result.terminal, text: body.text, files: draft.files });
-        if (selected.current === id) revealTerminal(id);
+      if (result.awaitingInput || result.awaitingRestart) {
+        saveTerminalTurn(id, { lease: result.terminal, text: body.text, files: draft.files, restart: !!result.awaitingRestart });
+        if (result.awaitingInput && selected.current === id) revealTerminal(id);
         await load(id);
         return;
       }
@@ -1260,12 +1268,12 @@ function App() {
     }
   }
   useEffect(() => {
-    if (!pendingTerminalTurn || pendingTerminalTurn.chat !== cid || detail?.id !== cid || posting) return;
+    if (!pendingTerminalTurn || detail?.id !== cid || posting) return;
     const pending = pendingTerminalTurn;
-    if (draft.text !== pending.text || draft.files !== pending.files || detail.terminalLease !== pending.lease) {
-      setPendingTerminalTurn(null);
-    } else if (!terminalWaiting && terminalPromptReady && terminalLease === pending.lease) {
-      setPendingTerminalTurn(null);
+    if (draft.text !== pending.text || draft.files !== pending.files || !pending.restart && detail.terminalLease !== pending.lease) {
+      saveTerminalTurn(cid, null);
+    } else if (!terminalWaiting && terminalPromptReady && (pending.restart ? terminalLease !== pending.lease : terminalLease === pending.lease)) {
+      saveTerminalTurn(cid, null);
       send();
     }
   }, [pendingTerminalTurn, cid, detail?.id, detail?.terminalLease, posting, draft.text, draft.files,
@@ -1470,7 +1478,7 @@ function App() {
   }
   async function archiveChat(chat, archived, stopActive = false) {
     if (busy.current) return;
-    if (archived && !stopActive && (chat.active || busyIds.has(chat.id))) { setTask(chat); M("archiveActive"); return; }
+    if (archived && !stopActive && (chat.active || busyIds.has(chat.id) || terminalActiveChats.includes(chat.id))) { setTask(chat); M("archiveActive"); return; }
     try {
       await api(`chats/${chat.id}`, "PATCH", { archived, ...(stopActive ? { stopActive } : {}) });
       if (stopActive) M("");
@@ -1478,7 +1486,14 @@ function App() {
       else if (selected.current === chat.id) await load(chat.id);
       await Promise.all([listRefresh(), healthRefresh()]);
       notify(archived ? "会话已归档，可在列表筛选中恢复。" : "会话已恢复。");
-    } catch(e) { notify(e.message); }
+    } catch(e) {
+      if (archived && !stopActive && e.status === 409 && e.message.includes("确认停止并归档")) { setTask(chat); M("archiveActive"); }
+      else notify(e.message);
+    }
+  }
+  async function requestQuit() {
+    try { await api("quit", "POST", {}); SD(true); }
+    catch (e) { if (e.status === 409) M("quit"); else notify(e.message); }
   }
   async function copyIdentity(chat) {
     try {
@@ -1792,7 +1807,7 @@ function App() {
                   onClick={() => send("literal")}>按原文发送</button>}
               </div>}
               <ComposerTools model={draft.model} modelNames={modelNames}
-                modelTitle={terminalBusy ? `${nativeModelNotice}当前：${modelNames[draft.model]}` : undefined}
+                modelTitle={terminalBusy ? `工具栏只修改当前会话。手动输入时，${nativeModelNotice}当前：${modelNames[draft.model]}` : undefined}
                 effort={draft.effort} efforts={Object.fromEntries(["auto", ...(health?.efforts || [])].map(k => [k, effortNames[k] || k]))}
                 access={access} accessNames={accessName} accessChoices={permissionModes} legacyAccess={legacyPermissions}
                 accessTitle={accessOptions[access]?.[1] || "遵循原生 Claude Code 权限模式。"} firstFullAccess={!fullConfirmed}
@@ -1805,7 +1820,7 @@ function App() {
                 sendName={terminalBusy ? "发送到原生终端" : printWorking ? "发送" : indentedSkill ? "执行 Skill" : slash.intent?.entry ? "执行命令" : "发送"}
                 sendLabel={terminalBusy ? "发送至终端" : printWorking ? "发送" : indentedSkill ? "执行 Skill" : slash.intent?.entry ? "执行" : "发送"} />
             </div>
-            {nativeTerminal?.pendingOptions ? <div className="composerOptionNote" role="status">设置已排队，请先处理原生终端里的提示。</div> :
+            {nativeTerminal?.pendingOptions ? <div className="composerOptionNote" role="status">本轮结束后生效，终端空闲时会自动重连。</div> :
               (active || terminalBusy) && optionNotes[cid]?.text && <div className="composerOptionNote" role="status">{optionNotes[cid].text}</div>}
             {background.length > 0 && <details className="backgroundStatus">
               <summary>后台任务 {background.length} 项运行中</summary>
@@ -1815,8 +1830,8 @@ function App() {
             {!!nativeTerminal?.background && <button type="button" className="backgroundStatus quiet" title="在原生终端打开 /tasks，可单独停止任务"
               disabled={posting} onClick={() => !busy.current && sendToTerminal("/tasks")}>后台任务 {nativeTerminal.background} 项运行中 · 管理</button>}
             {terminalWaiting && <button type="button" className="questionTerminalHint" onClick={() => revealTerminal()}>终端在等你确认 · 去原生终端处理</button>}
-            {pendingTerminalTurn?.chat === cid && terminalWaiting && <div className="composerOptionNote" role="status">
-              终端就绪后发送这条消息。 <button type="button" className="quiet" onClick={() => setPendingTerminalTurn(null)}>取消待发送</button>
+            {pendingTerminalTurn && (terminalWaiting || pendingTerminalTurn.restart) && <div className="composerOptionNote" role="status">
+              {pendingTerminalTurn.restart ? "终端重连后发送这条消息。" : "终端就绪后发送这条消息。"} <button type="button" className="quiet" onClick={() => saveTerminalTurn(cid, null)}>取消待发送</button>
             </div>}
             {!!runIndex?.codexPending?.[cid] && <button type="button" className="backgroundStatus quiet" onClick={revealCodex}>Codex 有 {runIndex.codexPending[cid]} 条新回报 · 查看</button>}
             <div className="composerfoot compactFoot">
@@ -2095,7 +2110,7 @@ function App() {
             </a>
           </details>
           <div className="modalactions">
-            <button className="quiet" onClick={() => M("quit")}>
+            <button className="quiet" onClick={requestQuit}>
               <Power size={14} />
               退出工作台
             </button>
@@ -2156,20 +2171,20 @@ function App() {
         })}>移除项目登记</button></div>
       </Modal>}
       {modal === "delete" && task && <Modal title="删除这段本机记录？" close={() => M("")}>
-        <p className="desc">「{task.title}」将从工作台移除，不可撤销。Claude Code 自己的原生记录不受影响。</p>
-        <div className="modalactions"><button className="quiet" onClick={() => M("")}>取消</button><button className="destructive" disabled={busyIds.has(task.id)} onClick={() => action(async () => {
-          await api(`chats/${task.id}`, "DELETE", {});
+        <p className="desc">「{task.title}」将从工作台移除，不可撤销。Claude Code 自己的原生记录不受影响。{(busyIds.has(task.id) || terminalActiveChats.includes(task.id)) && " 删除会停止此会话正在进行的工作，并关闭终端。"}</p>
+        <div className="modalactions"><button className="quiet" onClick={() => M("")}>取消</button><button className="destructive" onClick={() => action(async () => {
+          await api(`chats/${task.id}`, "DELETE", busyIds.has(task.id) || terminalActiveChats.includes(task.id) ? {stop:true} : {});
           const remaining = await listRefresh();
           if (selected.current === task.id) pick(remaining.find(c => !c.archived && (c.project || null) === project)?.id || null, project);
           W(old => Object.fromEntries(Object.entries(old).filter(([id]) => id !== task.id)));
           setSidebar(await api("sidebar"));
-        })}>确认删除</button></div>
+        })}>{busyIds.has(task.id) || terminalActiveChats.includes(task.id) ? "停止并删除" : "确认删除"}</button></div>
       </Modal>}
       {modal === "notices" && <Modal title="开源组件与许可证" close={() => M("setup")}><pre className="inkNotices">{noticeText}</pre></Modal>}
       {modal === "quit" && (
         <Modal title="退出本机工作台？" close={() => M("")}>
           <p className="desc">
-            {hasActivity ? `退出会停止 ${busyIds.size} 个会话的工作，并关闭 ${terminalChats.length} 个 CC Frontstage 终端连接。已收到的回复会保留；不退出可继续留在通知区。` : "这会关闭本机服务，保留对话。"}
+            退出会停止正在运行的任务并关闭终端。已收到的回复会保留。
           </p>
           <div className="modalactions">
             <button className="quiet" onClick={() => M("")}>
@@ -2179,12 +2194,12 @@ function App() {
               className="primary"
               onClick={() =>
                 action(async () => {
-                  await api("quit", "POST", hasActivity ? { stop: true } : {});
+                  await api("quit", "POST", { stop: true });
                   SD(true);
                 })
               }
             >
-              {hasActivity ? "停止任务并退出" : "确认退出"}
+              停止任务并退出
             </button>
           </div>
         </Modal>

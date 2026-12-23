@@ -109,7 +109,7 @@ def spin(predicate, seconds):
 
 def idle(d):
     if d.closing or d.has_activity():
-        raise Problem("请等当前回复完成、关闭原生终端并保持工作台打开，再安装更新。", 409)
+        raise Problem("请先处理进行中的回复、后台任务或终端输入，再安装更新。", 409)
 
 
 class Updater:

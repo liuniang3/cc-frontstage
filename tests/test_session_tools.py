@@ -363,8 +363,6 @@ def test_terminal_print_exclusion_and_real_native_ui(lab):
         assert lab.finish(lab.turn(other, "并行终端测试"))[0]["state"] == "done"
         assert lab.api(path)["kind"] == "owned"
         reject(409, lambda: lab.turn(c, "NEVER_SENT"))
-        lab.api("chats/" + c, "PATCH", {"archived": True})  # Archiving need not stop an owned terminal.
-        assert lab.api("chats/" + c)["archived"] and lab.api(path)["kind"] == "owned"
         reject(400, lambda: lab.api(term + "/input", "POST", {"cols": 1, "rows": 9}))
         lab.api(term + "/input", "POST", {"cols": 100, "rows": 27})
         rev = 0
@@ -709,75 +707,66 @@ def test_terminal_completion_notified_once_without_historical_or_interrupted_tur
     assert journal.completed == 0
 
 
-def test_terminal_option_waits_for_echo_empty_editor_and_user_confirmation(monkeypatch):
-    import threading
-    from collections import deque
-    from types import SimpleNamespace
-    from native_console import Console
-
-    reg = {"native": "fixture", "status": "idle", "statusAt": 1}
-    monkeypatch.setattr("native_console.registration", lambda _: reg)
-    writes = []
-    term = Console.__new__(Console)
-    term.native, term.writer_pid, term.finished = "fixture", 1, False
-    term.retiring = False
-    term.pty = SimpleNamespace(write=writes.append)
-    term.lock = threading.RLock()
-    term.option_changed = threading.Condition(term.lock)
-    term.options, term.option_sent = deque(), None
-    term.prompt_empty = term.bracketed = True
-    term.queue_option("/model sonnet")
-    term.queue_option("/effort max")
-    term._observe_option("spinner\x1b[22;3H")
-    assert term.advance_options()
-    term._observe_option("/model\x1b[10Gsonnet\x1b[22;16H")
-    assert term.advance_options()
-    term._observe_option("\x1b[22;3H")
-    assert term.advance_options()  # the old idle registration is not an acknowledgement
-    reg.update(status="waiting", statusAt=2)
-    term._observe_option("Switch model?\x1b[22;3H")
-    assert term.advance_options()
-    assert writes == ["\x1b[200~/model sonnet\x1b[201~\r"]
-    reg.update(status="idle", statusAt=3)
-    assert not term.advance_options()
-    assert writes[1:] == ["\x1b[200~/effort max\x1b[201~\r"]
-
-
-def test_terminal_options_back_to_back_in_native_cli(lab):
-    import threading
+def test_terminal_restart_retains_native_draft_and_uses_launch_options(lab):
     from test_turn_recovery import wait_for
 
     cwd = lab.data / "workspace"
     (lab.cfg / ".claude.json").write_text(json.dumps({"hasCompletedOnboarding": True,
         "projects": {cwd.as_posix(): {"hasTrustDialogAccepted": True}}}), "utf-8")
-    gate = lab.mock.meter_continue = threading.Event()
-    chat = "chats/" + new(lab, "连续修改原生选项")
+    settings = lab.cfg / "settings.json"
+    original = settings.read_bytes()
+    chat = "chats/" + new(lab, "终端草稿与选项")
     endpoint = chat + "/terminal"
-    term = endpoint + "/" + lab.api(endpoint, "POST", {"cols": 50, "rows": 28})["lease"]
+    first = lab.api(endpoint, "POST", {})["lease"]
+    term = f"{endpoint}/{first}"
+    send = lambda op, body: lab.api(f"{term}/{op}", "POST", body)
+    wait_for(lambda: send("snapshot", {"after":-1})["inputReady"], 15)
+    send("send", {"text":"PINE-27"})
+    wait_for(lambda: len(lab.api(chat)["messages"]) >= 2 and lab.api(endpoint)["status"] == "idle", 16)
+    native = lab.api(chat + "/identity")["id"]
+    send("input", {"text":"manual native draft"})
+    wait_for(lambda: chat.split("/")[-1] in lab.api("runs")["terminalActiveChats"], 4)
+    for key, value in (("model","sonnet"), ("effort","max")):
+        assert lab.api(chat + "/options", "POST", {"key":key, "value":value})["applied"] == "pending"
+    wait_for(lambda: send("snapshot", {"after":-1})["pendingOptions"], 4)
+    assert lab.api(endpoint)["lease"] == first
+    assert lab.api(chat + "/turn", "POST", {"text":"RECALL_MARKER"})["awaitingRestart"]
+    send("input", {"text":"\x03"})
+    second = wait_for(lambda: (lease := lab.api(endpoint).get("lease")) and lease != first and lease, 15)
+    path = f"{endpoint}/{second}"
+    wait_for(lambda: lab.api(path + "/snapshot", "POST", {"after":-1})["inputReady"], 15)
+    lab.api(chat + "/turn", "POST", {"text":"RECALL_MARKER"})
+    fresh = wait_for(lambda: next((c for c in lab.mock.calls if c["tools"] and c["prompt"].endswith("RECALL_MARKER")), None), 15)
+    assert "sonnet" in fresh["model"] and fresh["effort"] == "max"
+    wait_for(lambda: lab.api(chat)["messages"][-1]["text"] == "记得：PINE-27。", 12)
+    assert lab.api(chat + "/identity")["id"] == native
+    assert "manual native draft" not in fresh["prompt"] and settings.read_bytes() == original
+    lab.api(path + "/close", "POST", {})
 
-    def output(after=0):
-        return lab.api(term + "/poll", "POST", {"after": after})["data"]
 
-    try:
-        wait_for(lambda: lab.api(endpoint)["status"] == "idle" and "\x1b[?2004h" in output(), 15)
-        lab.api(term + "/send", "POST", {"text": "LIVE_METER_QA PINE-27"})
-        wait_for(lambda: any("LIVE_METER_QA" in c["prompt"] for c in lab.mock.calls), 15)
-        rev = lab.api(term + "/poll", "POST", {"after": 0})["rev"]
-        # Deliberately no wait for a DOM update, redraw or registration change.
-        lab.api(chat + "/options", "POST", {"key": "model", "value": "sonnet"})
-        lab.api(chat + "/options", "POST", {"key": "effort", "value": "max"})
-        wait_for(lambda: "/effort" in output(rev), 8)
-        gate.set()
-        wait_for(lambda: lab.api(endpoint)["status"] == "idle", 15)
-        lab.api(term + "/send", "POST", {"text": "RECALL_MARKER after switches"})
-        fresh = wait_for(lambda: next((c for c in lab.mock.calls if c["tools"] and
-            c["prompt"].endswith("RECALL_MARKER after switches")), None), 15)
-        assert "sonnet" in fresh["model"] and fresh["effort"] == "max"
-        assert json.loads((lab.cfg / "settings.json").read_bytes())["model"] == "sonnet"
-        assert all("/effort" not in c["model"] for c in lab.mock.calls)
-    finally:
-        gate.set()
-        lab.api(term + "/close", "POST", {})
+def test_parallel_terminal_shutdown_waits_for_all_idle_writers():
+    from threading import Barrier, Event, RLock
+    from types import SimpleNamespace
+    from service import Desk
+
+    desk = Desk.__new__(Desk)
+    desk.lock = RLock()
+    desk.index_changed = lambda: None
+    desk.codex = SimpleNamespace(shutdown=lambda: None)
+    desk.active = {}
+    ready = Barrier(4)
+    terminals = {}
+    for i in range(4):
+        term = terminals[i] = SimpleNamespace(released=False, closed=Event(), mode='new')
+        def stop(*, graceful, force, terminal=term):
+            assert graceful
+            ready.wait(2)
+            terminal.closed.set()
+            return True
+        term.stop = stop
+    desk.terminals = terminals
+    desk.shutdown()
+    assert all(t.closed.is_set() for t in terminals.values())
 
 
 def test_terminal_stop_resume_and_native_clear(lab):

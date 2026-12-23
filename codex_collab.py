@@ -481,6 +481,7 @@ class Collaboration:
                     if owner.view.get("status") == "idle" and owner.view.get("inputReady")
                     and not owner.finished
                     and not owner.retiring
+                    and not owner.restart
                     else "busy"
                 )
             if (
@@ -513,6 +514,9 @@ class Collaboration:
         try:
             if mode == "terminal":
                 t = self.desk.terminals[cid]
+                if self.desk.terminal_restart(t, self.desk.store.chat(cid), check_route=True):
+                    self.db.settle(batch, "failed")
+                    return
                 with t.lock:
                     if t.view.get("status") != "idle":
                         self.db.settle(batch, "failed")

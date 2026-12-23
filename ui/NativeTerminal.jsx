@@ -44,6 +44,7 @@ export function NativeTerminal({ api, detail, health, options, beforeStart, chan
         S(s);
         // Reattach the view, not another CLI writer, after navigating back.
         if (s.kind === "owned" && s.lease && !lock.current) {
+          if (current.current !== s.lease) N("");
           current.current = s.lease;
           L(s.lease);
         }
