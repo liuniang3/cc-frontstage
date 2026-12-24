@@ -421,7 +421,8 @@ def test_terminal_question_native_multiselect_has_no_second_popup(lab, monkeypat
             result = wait_for(lambda: next((c['question_result'] for c in lab.mock.calls if 'question_result' in c), None), 18)
             assert '"Select several?"="Second, First"' in result['content']
             expect(pg.get_by_role("group", name="Claude Code 提问记录")).to_contain_text("Second, First", timeout=15000)
-            expect(pg.get_by_text("已收到你的选择。", exact=True)).to_be_visible(timeout=15000)
+            expect(pg.get_by_role("tabpanel", name="对话").get_by_text(
+                "已收到你的选择。", exact=True)).to_be_visible(timeout=15000)
             assert not errors
         finally:
             if route:

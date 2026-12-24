@@ -35,7 +35,7 @@ from native_models import model_catalogue, session_context
 from metrics import CostLedger, historical_reply_costs, model_id, totals
 from image_preview import ImageVault, project_image
 from native_history import confirmed_turn, discover, restore_question_receipts, saved_cost_state, stamp
-from native_console import ACTIVE_STATUS, Console, INPUT_STATUS, WAIT_STATUS, native_status, attach_target, registration
+from native_console import ACTIVE_STATUS, Console, WAIT_STATUS, native_status, attach_target, registration
 from terminal_journal import AgentJournals, TerminalJournal
 from quota import Quota
 from folders import local_folder, choose_folder
@@ -568,25 +568,22 @@ class Desk:
             return {"lease": term.id, "mode": mode}
 
     def _terminal_tick(self, t, closing=False):
-        reg = registration(t.writer_pid)
-        switched = bool(reg and reg["native"] != t.native)
-        status = reg["status"] if reg else "starting"
-        if status in INPUT_STATUS:
-            t.startup_picker = False
-        if (t.picker or (t.startup_picker and status == 'starting')) and not switched and status not in WAIT_STATUS:
-            status = "waiting"
-        if status == "idle" and (reg["statusAt"] == t.submitted_status
-                    and time.monotonic() - t.submitted_at < .75):
-            status = "busy"
-        # Drain the original file even on /clear; don't mislabel the new session
-        # (or /resume selection) as a turn in this chat.
-        turns = t.journal.poll(status, closing=closing or switched, interrupted=t.interrupted)
+        with t.lock:
+            reg = registration(t.writer_pid)
+            switched = bool(reg and reg["native"] != t.native)
+            status, ready, shell = t.input_state(reg)
+            if status == "idle" and (reg["statusAt"] == t.submitted_status
+                        and time.monotonic() - t.submitted_at < .75):
+                status = "busy"
+            # Drain the original file even on /clear; don't mislabel the new session.
+            turns = t.journal.poll(status, closing=closing or switched, interrupted=t.interrupted)
+            background = t.journal.background_count or shell
         changes = self.store.save_terminal(t.chat, t.native, t.route, turns) if turns else ()
         if changes: self.codex.decorate(t.chat,changes)
         t.update_view(changes, status=status, sessionChanged=switched, pendingOptions=t.restart,
                       manualDraft=t.manual_edit and status == 'idle',
-                      inputReady=not switched and not t.retiring and t.bracketed and status in INPUT_STATUS,
-                      background=t.journal.background_count, done=closing)
+                      inputReady=not switched and not t.retiring and ready,
+                      background=background, done=closing)
         active = not closing and t.active()
         if active != getattr(t, 'reported_active', False):
             t.reported_active = active

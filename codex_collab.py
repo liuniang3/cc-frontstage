@@ -482,6 +482,7 @@ class Collaboration:
                     and not owner.finished
                     and not owner.retiring
                     and not owner.restart
+                    and not owner.active()
                     else "busy"
                 )
             if (

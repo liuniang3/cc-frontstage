@@ -375,8 +375,12 @@ class TerminalJournal:
                 agent = "agent-" + result["agentId"]
                 self.agent_turns.setdefault(agent, turn)
                 self.agent_tools[agent] = next((b.get("tool_use_id") for b in blocks if isinstance(b, dict) and b.get("type") == "tool_result"), None) if isinstance(blocks, list) else None
-            if turn and isinstance(result, dict) and result.get("isAsync") and isinstance(result.get("agentId") or result.get("taskId") or result.get("backgroundTaskId"), str):
-                task = result.get("agentId") or result.get("taskId") or result["backgroundTaskId"]
+            task = None
+            if isinstance(result, dict):
+                task = result.get("backgroundTaskId")
+                if not task and result.get("isAsync"):
+                    task = result.get("agentId") or result.get("taskId")
+            if turn and isinstance(task, str) and task:
                 tool_id = next((b.get("tool_use_id") for b in blocks if isinstance(b, dict) and b.get("type") == "tool_result"), None) if isinstance(blocks, list) else None
                 self.tasks[task] = turn
                 if result.get("agentId"):

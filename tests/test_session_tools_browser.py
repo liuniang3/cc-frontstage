@@ -6,6 +6,7 @@ import threading
 import time
 from datetime import datetime
 
+import pytest
 from playwright.sync_api import sync_playwright, expect
 from test_dsh_sessions import lab, new, run
 from test_dsh_browser import browser, window, btn, item, emit
@@ -83,7 +84,9 @@ def test_default_terminal_first_send_hidden_stop_prompt_and_direct_switch(tmp_pa
         fixture.close()
 
 
-def test_default_idle_terminal_retires_and_resumes_same_native_session(tmp_path, monkeypatch):
+@pytest.mark.parametrize('stale_shell', [False, True], ids=['idle', 'stale-shell'])
+def test_default_idle_terminal_retires_and_resumes_same_native_session(tmp_path, monkeypatch, stale_shell):
+    from native_console import registration
     from offline_lab import Lab
     from service import Desk
     from test_turn_recovery import wait_for
@@ -109,6 +112,13 @@ def test_default_idle_terminal_retires_and_resumes_same_native_session(tmp_path,
         wait_for(lambda: desk.detail(cid)['messages'] and desk.detail(cid)['messages'][-1]['state']=='done', 15)
         original.input({'text':'a'})
         assert desk.has_activity() and original.manual_edit
+        if stale_shell:
+            def shell_after_turn(pid):
+                row = registration(pid)
+                return {**row, 'status': 'shell'} if row and row['status'] == 'idle' else row
+
+            monkeypatch.setattr('service.registration', shell_after_turn)
+            monkeypatch.setattr('native_console.registration', shell_after_turn)
         original.input({'text':'\x7f'})
         try:
             wait_for(lambda: not original.manual_edit, 5)

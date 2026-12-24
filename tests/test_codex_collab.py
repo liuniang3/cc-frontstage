@@ -10,6 +10,7 @@ from codex_mcp import run as mcp_run, TOOLS
 from engine import Problem
 from store import Store
 from offline_lab import Lab
+from test_dsh_sessions import lab, new
 from test_turn_recovery import wait_for
 
 
@@ -337,6 +338,7 @@ def test_three_channels_share_written_receipts_and_busy_terminal_waits(tmp_path)
     term.released = term.finished = term.retiring = term.picker = term.startup_picker = term.restart = False
     term.manual_edit = False
     term.submitted_at = 0
+    term.prompt_idle = False
     term.mode = 'new'
     term.route = term.next_route = None
     term.selection = d.terminal_selection(st.chat(cid))
@@ -352,6 +354,10 @@ def test_three_channels_share_written_receipts_and_busy_terminal_waits(tmp_path)
     x.wake(cid)
     assert x.db.links(cid)[0]["seen"] == 0 and not buf
     term.view["status"] = "idle"
+    term.view["background"] = 1
+    x.wake(cid)
+    assert x.db.links(cid)[0]["seen"] == 0 and not buf
+    term.view["background"] = 0
     with patch(
         "native_console.registration",
         return_value={"native": sid, "status": "waiting", "statusAt": 0},
@@ -370,6 +376,66 @@ def test_three_channels_share_written_receipts_and_busy_terminal_waits(tmp_path)
         and buf[0].endswith("\x1b[201~\r")
     )
     st.db.close()
+
+
+def test_terminal_delivers_codex_report_after_shell_status_lingers(lab):
+    # Use only the fixture process and its synthetic Codex transcript.
+    tid = str(uuid.uuid4())
+    transcript_path = transcript(lab.home / "offline-codex", tid)
+    cwd = lab.data / "workspace"
+    (lab.cfg / ".claude.json").write_text(json.dumps({"hasCompletedOnboarding": True,
+        "projects": {cwd.as_posix(): {"hasTrustDialogAccepted": True}}}), "utf-8")
+    settings = lab.cfg / "settings.json"
+    settings.write_text(json.dumps({**json.loads(settings.read_bytes()),
+                                    "permissions": {"allow": ["Bash"]}}), "utf-8")
+    lab.api("preferences", "PATCH", {"conversationMode": "terminal"})
+    cid = new(lab, "Codex 回报与后台命令")
+    chat = f"chats/{cid}"
+    codex = chat + "/codex/"
+    lab.api(codex + "enable", "POST", {"enabled": True})
+    lab.api(codex + "link", "POST", {"thread": tid, "confirm": True})
+    lease = lab.api(chat + "/turn", "POST", {"text": "INK_BG_COMMAND_QA"})["terminal"]
+    term = f"{chat}/terminal/{lease}"
+    sid = wait_for(lambda: (identity := lab.api(chat + "/identity"))["native"] and identity["id"], 10)
+
+    def registry():
+        for path in (lab.cfg / "sessions").glob("*.json"):
+            try:
+                row = json.loads(path.read_bytes())
+            except (OSError, ValueError):
+                continue
+            if row.get("sessionId") == sid:
+                return path, row
+        return None, {}
+
+    def snapshot():
+        return lab.api(term + "/snapshot", "POST", {"after": -1})
+
+    def override_status(status):
+        path, row = registry()
+        assert row["status"] == "idle"
+        row["status"] = status
+        # Emulate a registry value that was not updated after the previous turn.
+        pending = path.with_suffix(".tmp")
+        pending.write_text(json.dumps(row), "utf-8")
+        pending.replace(path)
+        time.sleep(.45)
+        assert registry()[1]["status"] == status
+
+    wait_for(lambda: registry()[1].get("status") == "shell", 15)
+    wait_for(lambda: (view := snapshot())["background"] == 1 and view["inputReady"], 5)
+    assert cid in lab.api("runs")["terminalActiveChats"]
+    wait_for(lambda: registry()[1].get("status") == "idle" and snapshot()["background"] == 0, 15)
+    override_status("shell")
+    append(transcript_path, record("task_complete", last_agent_message="CX_SHELL_REPORT_QA"))
+    wait_for(lambda: any("CX_SHELL_REPORT_QA" in call["prompt"] for call in lab.mock.calls), 18)
+    wait_for(lambda: any(row["meta"].get("codexReport") for row in lab.api(chat)["messages"]), 12)
+    wait_for(lambda: registry()[1].get("status") == "idle", 12)
+    override_status("future-editor-status")
+    assert snapshot()["inputReady"]
+    assert lab.api(chat + "/turn", "POST", {"text": "AFTER_SHELL_USER_QA"})["terminal"] == lease
+    wait_for(lambda: any(call["prompt"].endswith("AFTER_SHELL_USER_QA") for call in lab.mock.calls), 15)
+    assert lab.api(chat + "/identity")["id"] == sid
 
 
 def test_browser_optin_link_timeline_policy_and_report(tmp_path, monkeypatch):

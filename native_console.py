@@ -21,6 +21,7 @@ ACTIVE_STATUS = (INPUT_STATUS - {'idle'}) | WAIT_STATUS
 TERMINAL_EXIT_SECONDS = 6
 # Some startup and login pickers appear before Claude writes a registration.
 ANSI = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]")
+INPUT_SIGNAL = re.compile(r"\x1b(?:\[\?2004([hl])|\][02];([^\x07\x1b]))")
 TERMINAL_REPORT = re.compile(r"(?:\x1b\[(?:\d+;\d+R|[IO]|[?>]?[\d;]*c))+")
 TERMINAL_MOUSE = re.compile(r"(?:\x1b\[<\d+;\d+;\d+[Mm])+")
 EDITOR_ERASE = re.compile(r"(?:[\x04\x08\x0b\x15\x17\x7f]|\x1b\[3(?:;\d+)?~)+")
@@ -29,7 +30,7 @@ EDITOR_APPEND = re.compile(r"[ A-Za-z0-9\u4e00-\u9fff]+")
 EMPTY_EDITOR_HINT = re.compile(r"^[ \t]*[\r\n]\s*(?:─+\s+[^\r\n?]*?)?(?:·\s*)?\?\s+for\s+shortcuts\b")
 STARTUP_PICKER = re.compile(r"(?:trust this (?:repository|folder)|is this a project you|"
                     r"select login method|choose how to log in|log in to claude|login method|"
-                    r"select (?:a |your )?(?:terminal style|theme))", re.I)
+                    r"select (?:a |your )?(?:terminal style|theme)|running in bypass permissions mode)", re.I)
 PICKER = re.compile(r"(?:switch model\?|enter to (?:confirm|save|select)|"
                     r"(?:approve|accept) this plan|would you like to proceed)", re.I)
 STATUS = {
@@ -44,6 +45,7 @@ STATUS = {
     "blocked",
     "completed",
 }
+SHELLS = {"bash.exe", "sh.exe", "cmd.exe", "pwsh.exe", "powershell.exe"}
 
 
 def alive(pid):
@@ -69,6 +71,36 @@ def alive(pid):
         k.CloseHandle(wintypes.HANDLE(h))
 
 
+def shell_child_running(pid):
+    """A terminal can have a native shell task before it appears in JSONL."""
+    class Entry(ctypes.Structure):
+        _fields_ = [("size", wintypes.DWORD), ("usage", wintypes.DWORD), ("pid", wintypes.DWORD),
+                    ("heap", ctypes.c_size_t), ("module", wintypes.DWORD), ("threads", wintypes.DWORD),
+                    ("parent", wintypes.DWORD), ("priority", wintypes.LONG), ("flags", wintypes.DWORD),
+                    ("name", wintypes.WCHAR * 260)]
+
+    k = ctypes.WinDLL("kernel32", use_last_error=True)
+    k.CreateToolhelp32Snapshot.argtypes = [wintypes.DWORD, wintypes.DWORD]
+    k.CreateToolhelp32Snapshot.restype = wintypes.HANDLE
+    snapshot = k.CreateToolhelp32Snapshot(2, 0)  # TH32CS_SNAPPROCESS
+    if snapshot == wintypes.HANDLE(-1).value:
+        return True
+    try:
+        first, next_entry = k.Process32FirstW, k.Process32NextW
+        for call in (first, next_entry):
+            call.argtypes = [wintypes.HANDLE, ctypes.POINTER(Entry)]
+            call.restype = wintypes.BOOL
+        row = Entry(size=ctypes.sizeof(Entry))
+        found = first(snapshot, ctypes.byref(row))
+        while found:
+            if row.parent == pid and row.name.lower() in SHELLS and alive(row.pid):
+                return True
+            found = next_entry(snapshot, ctypes.byref(row))
+        return ctypes.get_last_error() != 18  # ERROR_NO_MORE_FILES
+    finally:
+        k.CloseHandle(wintypes.HANDLE(snapshot))
+
+
 def registration(pid):
     p = config_home() / "sessions" / f"{pid}.json"
     if not local_entry(p, stat.S_ISREG):
@@ -80,7 +112,7 @@ def registration(pid):
             return None
         return {"native": sid, "pid": pid, "cwd": r.get("cwd"),
                 "kind": "background" if r.get("kind") in ("bg", "background") else "external",
-                "status": r.get("status") if r.get("status") in STATUS else "starting",
+                "status": r["status"] if isinstance(r.get("status"), str) and r["status"] else "starting",
                 "statusAt": r.get("statusUpdatedAt")}
     except (ValueError, OSError, AttributeError, TypeError, RecursionError):
         return None
@@ -102,6 +134,8 @@ def native_status(sid, folder=None):
         if target is not None and (not isinstance(r["cwd"], str) or os.path.normcase(os.path.normpath(r["cwd"])) != target):
             continue
         if alive(pid):
+            if r["status"] not in STATUS:
+                r["status"] = "busy"
             return r
     return None
 
@@ -185,6 +219,7 @@ class Console:
         self.picker = False
         self.startup_picker = False
         self.bracketed = False
+        self.prompt_idle = False
         self.last_use = self.last_view = time.monotonic()
         self.manual_edit = False
         self.draft_shape = ""
@@ -223,9 +258,7 @@ class Console:
                     data = self.pty.read()
                     running = self.pty.isalive()
                     if data:
-                        protocol = self.control_tail + data
-                        for match in re.finditer(r"\x1b\[\?2004([hl])", protocol):
-                            self.bracketed = match[1] == "h"
+                        self.observe_input_signal(data)
                         starting = self.view['status'] == 'starting' or self.startup_picker
                         if not self.bracketed or starting:
                             # ConPTY advances to the next word using CHA (CSI G)
@@ -240,7 +273,6 @@ class Console:
                                 self.screen_tail = ""
                         else:
                             self.picker = self.picker or bool(PICKER.search(self.screen_tail))
-                        self.control_tail = protocol[-15:]
                         data = data[-131072:]
                         self.rev += 1
                         self.buffer.append((self.rev, data))
@@ -273,6 +305,37 @@ class Console:
         return (self.manual_edit or self.picker or self.startup_picker or self.view.get('background', 0)
                 or self.view['status'] in ACTIVE_STATUS or time.monotonic() - self.submitted_at < .75)
 
+    def observe_input_signal(self, data):
+        protocol = self.control_tail + data
+        for match in INPUT_SIGNAL.finditer(protocol):
+            if match.end() <= len(self.control_tail):
+                continue
+            if match[1]:
+                self.bracketed = match[1] == "h"
+                if not self.bracketed:
+                    self.prompt_idle = False
+            else:
+                # Both native TUIs announce the idle editor with a ✳ title.
+                self.prompt_idle = match[2] == "✳"
+        self.control_tail = protocol[-8:]
+
+    def input_state(self, reg):
+        status = reg["status"] if reg else "starting"
+        known_editor = status in INPUT_STATUS
+        if known_editor or self.prompt_idle:
+            self.startup_picker = False
+        if status in WAIT_STATUS or self.picker or self.startup_picker:
+            return status if status in WAIT_STATUS else "waiting", False, 0
+        if status in STATUS:
+            return status, self.bracketed and known_editor, 0
+        # 'shell' is emitted while a background command runs. The same value
+        # can outlive the command. Require a current editor signal before
+        # accepting input, and keep retirement blocked while any shell lives.
+        ready = self.bracketed and self.prompt_idle
+        shell = status == "shell" and (not ready or self.journal.background_count
+                                       or shell_child_running(self.writer_pid))
+        return ("idle" if ready else "busy"), ready, int(bool(shell))
+
     def stop(self, *, graceful=False, force=True, restart=False):
         with self.stop_lock:
             if graceful and force and self.mode != 'attach':
@@ -292,8 +355,9 @@ class Console:
                     self.finished = True
                     return True
                 reg = registration(self.writer_pid) if graceful else None
+                state = self.input_state(reg) if reg else None
                 idle = (self.mode != 'attach' and self.bracketed and not self._active() and
-                        reg and reg['status'] == 'idle')
+                        reg and reg["native"] == self.native and state == ("idle", True, 0))
                 if not idle and not force:
                     return False
                 self.retiring = True
@@ -305,7 +369,9 @@ class Console:
                         with self.lock:
                             if not self.pty.isalive():
                                 break
-                            if (current := registration(self.writer_pid)) and current["status"] != "idle":
+                            current = registration(self.writer_pid)
+                            if current and (current["native"] != self.native or
+                                            self.input_state(current) != ("idle", True, 0)):
                                 break
                             self.pty.write("\x04")
                         time.sleep(.3)
@@ -358,7 +424,9 @@ class Console:
                 raise Problem("终端在等你确认。处理后可发送，草稿已保留。", 409)
             if self.view["done"] or self.view["sessionChanged"]:
                 raise Problem("原生终端已退出或切换会话。", 409)
-            raise Problem("原生终端仍在启动，草稿已保留。", 409)
+            if self.view["status"] == "starting":
+                raise Problem("原生终端仍在启动，草稿已保留。", 409)
+            raise Problem("终端尚未回到输入区，草稿已保留。", 409)
 
     def try_idle_exit(self, now, idle_for=0, view_for=0, *, restart=False):
         with self.lock:
@@ -372,6 +440,7 @@ class Console:
         self.last_use = self.submitted_at
         self.submitted_status = reg["statusAt"]
         self.interrupted = False
+        self.prompt_idle = False
 
     def submit(self, text, *, idle_only=False):
         if not isinstance(text, str) or not text.strip():
@@ -386,14 +455,13 @@ class Console:
             r = registration(self.writer_pid)
             if self.finished or self.retiring or not r or r["native"] != self.native:
                 raise Problem("终端已退出或切换会话。", 409)
-            # The 2.1.337 editor stays open during work and owns its queue.
-            # Its registration marks native menus and approvals as waiting.
-            if idle_only and (r["status"] != "idle" or self._active()):
+            status, ready, shell = self.input_state(r)
+            if idle_only and (status != "idle" or shell or self._active()):
                 raise Problem("Codex 回报等终端空闲后送入。", 409)
             if self.manual_edit:
                 raise Problem("请先处理终端里的草稿。若输入框已空，可在空闲的终端里按一次 Ctrl+C 解除。", 409)
-            if not self.bracketed or self.picker or r["status"] not in INPUT_STATUS:
-                raise Problem("请先处理右侧终端的提示。" if r["status"] != "starting" else "终端正在启动。", 409)
+            if not ready:
+                raise Problem("终端正在启动。" if status == "starting" else "请先处理右侧终端的提示。", 409)
             # Bracketed paste preserves the entered Unicode and newlines. A
             # terminal Enter submits it; no command, prefix or prompt is added.
             self._paste(text, r)
@@ -480,6 +548,8 @@ class Console:
         if not (self.view["inputReady"] and self.bracketed and not self.picker):
             return
         if text in ("\r", "\x03"):
+            if text == "\r" and self.manual_edit:
+                self.prompt_idle = False
             self.clear_draft()
             self.submitted_at = self.last_use
         elif EDITOR_ERASE.fullmatch(text):

@@ -568,9 +568,11 @@ class Lab:
             self.api('preferences', 'PATCH', {'conversationMode':conversation})
 
     def setroute(self, good):
+        tui = {"tui": "fullscreen"} if os.getenv("CCFRONTSTAGE_QA_TUI") == "fullscreen" else {}
         (self.cfg / "settings.json").write_text(
             json.dumps(
                 {
+                    **tui,
                     "env": {
                         "ANTHROPIC_BASE_URL": (
                             f"http://127.0.0.1:{self.port}"
