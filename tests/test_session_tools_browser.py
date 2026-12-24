@@ -87,7 +87,7 @@ def test_default_terminal_first_send_hidden_stop_prompt_and_direct_switch(tmp_pa
 @pytest.mark.parametrize('stale_shell', [False, True], ids=['idle', 'stale-shell'])
 def test_default_idle_terminal_retires_and_resumes_same_native_session(tmp_path, monkeypatch, stale_shell):
     from native_console import registration
-    from offline_lab import Lab
+    from offline_lab import Lab, resident_mcp, resident_mcp_parent
     from service import Desk
     from test_turn_recovery import wait_for
     from update_install import idle as allow_update
@@ -103,8 +103,11 @@ def test_default_idle_terminal_retires_and_resumes_same_native_session(tmp_path,
         monkeypatch.setattr('service.TERMINAL_VIEW_GRACE', .6)
         root = tmp_path / 'idle-desk'; root.mkdir()
         cwd = root / 'workspace'
-        (fixture.cfg / '.claude.json').write_text(json.dumps({'hasCompletedOnboarding':True,
-            'projects':{cwd.as_posix():{'hasTrustDialogAccepted':True}}}), 'utf-8')
+        profile = {'hasCompletedOnboarding':True, 'projects':{cwd.as_posix():{'hasTrustDialogAccepted':True}}}
+        if stale_shell:
+            mcp, marker = resident_mcp(tmp_path)
+            profile['mcpServers'] = {'resident-fixture': mcp}
+        (fixture.cfg / '.claude.json').write_text(json.dumps(profile), 'utf-8')
         desk = Desk(root)
         cid = desk.store.create()
         first = desk.conversation_turn(cid, {'text':'PINE-27 记住上下文'})['terminal']
@@ -113,6 +116,9 @@ def test_default_idle_terminal_retires_and_resumes_same_native_session(tmp_path,
         original.input({'text':'a'})
         assert desk.has_activity() and original.manual_edit
         if stale_shell:
+            wait_for(marker.is_file, 10)
+            mcp_parent = resident_mcp_parent(marker, original.writer_pid)
+
             def shell_after_turn(pid):
                 row = registration(pid)
                 return {**row, 'status': 'shell'} if row and row['status'] == 'idle' else row
@@ -127,6 +133,8 @@ def test_default_idle_terminal_retires_and_resumes_same_native_session(tmp_path,
         wait_for(lambda: not desk.has_activity(), 5)
         allow_update(desk)
         assert original.closed.wait(10)
+        if stale_shell:
+            wait_for(lambda: not mcp_parent.is_running(), 7)
         assert desk.detail(cid)['nativeId'] == original.native
         second = desk.conversation_turn(cid, {'text':'RECALL_MARKER'})['terminal']
         assert first != second and desk.terminal_lease(cid,second).mode == 'resume'

@@ -865,6 +865,42 @@ def test_terminal_editor_erase_unlocks_only_empty_drafts(lab):
     assert lab.proc.wait(timeout=9) == 0
 
 
+def test_manual_background_shell_keeps_terminal_active_until_native_notification(lab):
+    from native_console import ANSI
+    from test_turn_recovery import wait_for
+
+    cwd = lab.data / "workspace"
+    (lab.cfg / ".claude.json").write_text(json.dumps({"hasCompletedOnboarding": True,
+        "projects": {cwd.as_posix(): {"hasTrustDialogAccepted": True}}}), "utf-8")
+    lab.api("preferences", "PATCH", {"conversationMode": "terminal"})
+    cid = new(lab, "手动后台命令")
+    chat = f"chats/{cid}"
+    lease = lab.api(chat + "/turn", "POST", {"text": "PINE-27"})["terminal"]
+    term = f"{chat}/terminal/{lease}"
+    snap = lambda: lab.api(term + "/snapshot", "POST", {"after": -1})
+    key = lambda text: lab.api(term + "/input", "POST", {"text": text})
+    wait_for(lambda: (lab.api(chat)["messages"] or [{}])[-1].get("state") == "done"
+             and snap()["status"] == "idle", 15)
+    try:
+        key("!")
+        time.sleep(.25)
+        key("for i in {1..120}; do [ ! -f ./release-manual-bash ] || break; sleep .25; done")
+        time.sleep(.25)
+        key("\r")
+        wait_for(lambda: "ctrl+b to run in background" in ANSI.sub(
+            lambda m: " " if m[0].endswith("G") else "",
+            lab.api(term + "/poll", "POST", {"after": 0})["data"]), 10)
+        key("\x02")
+        wait_for(lambda: (view := snap())["status"] == "idle" and view["background"] == 1, 10)
+        assert cid in lab.api("runs")["terminalActiveChats"]
+        reject(409, lambda: lab.api("quit", "POST", {}))
+    finally:
+        (cwd / "release-manual-bash").touch()
+    wait_for(lambda: snap()["status"] == "idle" and snap()["background"] == 0, 15)
+    assert lab.api(chat + "/turn", "POST", {"text": "RECALL_MARKER"})["terminal"] == lease
+    wait_for(lambda: lab.api(chat)["messages"][-1]["text"] == "记得：PINE-27。", 15)
+
+
 def test_parallel_terminal_shutdown_waits_for_all_idle_writers():
     from threading import Barrier, Event, RLock
     from types import SimpleNamespace

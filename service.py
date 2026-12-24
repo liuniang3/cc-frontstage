@@ -571,13 +571,13 @@ class Desk:
         with t.lock:
             reg = registration(t.writer_pid)
             switched = bool(reg and reg["native"] != t.native)
-            status, ready, shell = t.input_state(reg)
+            status, ready = t.input_state(reg)
             if status == "idle" and (reg["statusAt"] == t.submitted_status
                         and time.monotonic() - t.submitted_at < .75):
                 status = "busy"
             # Drain the original file even on /clear; don't mislabel the new session.
             turns = t.journal.poll(status, closing=closing or switched, interrupted=t.interrupted)
-            background = t.journal.background_count or shell
+            background = t.journal.background_count
         changes = self.store.save_terminal(t.chat, t.native, t.route, turns) if turns else ()
         if changes: self.codex.decorate(t.chat,changes)
         t.update_view(changes, status=status, sessionChanged=switched, pendingOptions=t.restart,

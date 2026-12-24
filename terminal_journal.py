@@ -16,6 +16,7 @@ _RECORD = re.compile(rb'"type"\s*:\s*"(?:user|assistant|system|cost-state|queue-
 _IGNORE = re.compile(rb'"type"\s*:\s*"api-request[^" ]*"')
 _COMMAND = re.compile(r"<command-name>([^<]+)</command-name>.*?(?:<command-args>(.*?)</command-args>)?$", re.S)
 _CONTEXT = re.compile(r"\*\*Model:\*\*\s*(\S+).*?\*\*Tokens:\*\*\s*([\d.,]+[kKmM]?)\s*/\s*([\d.,]+[kKmM]?)", re.S)
+_MANUAL_SHELL_TASK = re.compile(r"<bash-stdout>Command was manually backgrounded by user with ID: ([a-z0-9]+)\.")
 
 
 def quantity(text):
@@ -210,6 +211,7 @@ class TerminalJournal:
         self.agent_turns = {}
         self.agent_tools = {}
         self.tasks = {}
+        self.manual_shell_tasks = set()
         self.turns_by_id = {}
         self.turn = None
         self.context = None
@@ -308,7 +310,7 @@ class TerminalJournal:
 
     @property
     def background_count(self):
-        return len({task for t in self.turns_by_id.values() for task in t.activity.tasks})
+        return len(self.manual_shell_tasks) + len({task for t in self.turns_by_id.values() for task in t.activity.tasks})
 
     def take(self, row, child=None):
         typ = row.get("type")
@@ -356,8 +358,13 @@ class TerminalJournal:
                     self.changed.add(turn)
             return
         if child is None and typ == "user" and isinstance(msg, dict):
+            if row.get("rowSource") == "local" and isinstance(blocks, str):
+                if task := _MANUAL_SHELL_TASK.match(blocks):
+                    self.manual_shell_tasks.add(task[1])
+                    return
             if isinstance(blocks, str) and blocks.lstrip().startswith("<task-notification>"):
                 task = tag(blocks, "task-id")
+                self.manual_shell_tasks.discard(task)
                 turn = self.tasks.get(task) or turn
                 if turn and task:
                     self.costs.touch(turn.meter)
@@ -412,6 +419,10 @@ class TerminalJournal:
         if not child and typ == "assistant" and self.next_notice:
             notice, self.next_notice = self.next_notice, None
             turn = self.new(notice, "", notice=True)
+        if child is None and typ == "system" and subtype == "task_notification":
+            task = row.get("task_id")
+            if isinstance(task, str):
+                self.manual_shell_tasks.discard(task)
         if not turn:
             return
         if child:
@@ -463,6 +474,7 @@ class TerminalJournal:
             self.settle(*checkpoint)
         busy = status in ("busy", "running", "working", "waiting", "waiting_for_input", "needs_attention", "blocked")
         if closing:
+            self.manual_shell_tasks.clear()
             for item in self.waiting_inputs:
                 self.input_changes[item["id"]] = {**item, "state": "stopped", "note": "CLI 未开始处理；正文已保留。"}
             self.waiting_inputs.clear()

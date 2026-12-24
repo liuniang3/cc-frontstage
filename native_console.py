@@ -45,7 +45,6 @@ STATUS = {
     "blocked",
     "completed",
 }
-SHELLS = {"bash.exe", "sh.exe", "cmd.exe", "pwsh.exe", "powershell.exe"}
 
 
 def alive(pid):
@@ -69,36 +68,6 @@ def alive(pid):
         )
     finally:
         k.CloseHandle(wintypes.HANDLE(h))
-
-
-def shell_child_running(pid):
-    """A terminal can have a native shell task before it appears in JSONL."""
-    class Entry(ctypes.Structure):
-        _fields_ = [("size", wintypes.DWORD), ("usage", wintypes.DWORD), ("pid", wintypes.DWORD),
-                    ("heap", ctypes.c_size_t), ("module", wintypes.DWORD), ("threads", wintypes.DWORD),
-                    ("parent", wintypes.DWORD), ("priority", wintypes.LONG), ("flags", wintypes.DWORD),
-                    ("name", wintypes.WCHAR * 260)]
-
-    k = ctypes.WinDLL("kernel32", use_last_error=True)
-    k.CreateToolhelp32Snapshot.argtypes = [wintypes.DWORD, wintypes.DWORD]
-    k.CreateToolhelp32Snapshot.restype = wintypes.HANDLE
-    snapshot = k.CreateToolhelp32Snapshot(2, 0)  # TH32CS_SNAPPROCESS
-    if snapshot == wintypes.HANDLE(-1).value:
-        return True
-    try:
-        first, next_entry = k.Process32FirstW, k.Process32NextW
-        for call in (first, next_entry):
-            call.argtypes = [wintypes.HANDLE, ctypes.POINTER(Entry)]
-            call.restype = wintypes.BOOL
-        row = Entry(size=ctypes.sizeof(Entry))
-        found = first(snapshot, ctypes.byref(row))
-        while found:
-            if row.parent == pid and row.name.lower() in SHELLS and alive(row.pid):
-                return True
-            found = next_entry(snapshot, ctypes.byref(row))
-        return ctypes.get_last_error() != 18  # ERROR_NO_MORE_FILES
-    finally:
-        k.CloseHandle(wintypes.HANDLE(snapshot))
 
 
 def registration(pid):
@@ -325,16 +294,13 @@ class Console:
         if known_editor or self.prompt_idle:
             self.startup_picker = False
         if status in WAIT_STATUS or self.picker or self.startup_picker:
-            return status if status in WAIT_STATUS else "waiting", False, 0
+            return status if status in WAIT_STATUS else "waiting", False
         if status in STATUS:
-            return status, self.bracketed and known_editor, 0
-        # 'shell' is emitted while a background command runs. The same value
-        # can outlive the command. Require a current editor signal before
-        # accepting input, and keep retirement blocked while any shell lives.
+            return status, self.bracketed and known_editor
+        # The native editor can be idle while the registry reports 'shell'.
+        # The journal tracks background tasks independently of editor state.
         ready = self.bracketed and self.prompt_idle
-        shell = status == "shell" and (not ready or self.journal.background_count
-                                       or shell_child_running(self.writer_pid))
-        return ("idle" if ready else "busy"), ready, int(bool(shell))
+        return ("idle" if ready else "busy"), ready
 
     def stop(self, *, graceful=False, force=True, restart=False):
         with self.stop_lock:
@@ -357,7 +323,8 @@ class Console:
                 reg = registration(self.writer_pid) if graceful else None
                 state = self.input_state(reg) if reg else None
                 idle = (self.mode != 'attach' and self.bracketed and not self._active() and
-                        reg and reg["native"] == self.native and state == ("idle", True, 0))
+                        not self.journal.background_count and reg and reg["native"] == self.native
+                        and state == ("idle", True))
                 if not idle and not force:
                     return False
                 self.retiring = True
@@ -370,8 +337,8 @@ class Console:
                             if not self.pty.isalive():
                                 break
                             current = registration(self.writer_pid)
-                            if current and (current["native"] != self.native or
-                                            self.input_state(current) != ("idle", True, 0)):
+                            if self.journal.background_count or (current and (
+                                    current["native"] != self.native or self.input_state(current) != ("idle", True))):
                                 break
                             self.pty.write("\x04")
                         time.sleep(.3)
@@ -455,8 +422,8 @@ class Console:
             r = registration(self.writer_pid)
             if self.finished or self.retiring or not r or r["native"] != self.native:
                 raise Problem("终端已退出或切换会话。", 409)
-            status, ready, shell = self.input_state(r)
-            if idle_only and (status != "idle" or shell or self._active()):
+            status, ready = self.input_state(r)
+            if idle_only and (status != "idle" or self.journal.background_count or self._active()):
                 raise Problem("Codex 回报等终端空闲后送入。", 409)
             if self.manual_edit:
                 raise Problem("请先处理终端里的草稿。若输入框已空，可在空闲的终端里按一次 Ctrl+C 解除。", 409)

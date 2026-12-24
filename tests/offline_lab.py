@@ -179,7 +179,9 @@ class Mock(BaseHTTPRequestHandler):
             agent = "INK_BG_AGENT_QA" in last
             project_tool = {"id": "toolu_" + uuid.uuid4().hex, "name": "Agent" if agent else "Bash", "input": (
                 {"description": "验收后台子代理", "subagent_type": "general-purpose", "prompt": "INK_BG_CHILD_QA", "run_in_background": True} if agent else
-                {"description": "验收后台命令", "command": "sleep 3; printf BG-SHELL-19", "run_in_background": True}
+                {"description": "验收后台命令",
+                 "command": getattr(self.server, "background_command", "sleep 3; printf BG-SHELL-19"),
+                 "run_in_background": True}
             )}
             txt = ""
         elif permission_result and "INK_BG_" in prior_input:
@@ -470,6 +472,44 @@ class Mock(BaseHTTPRequestHandler):
             self.wfile.write(data)
             return
         self.sendjson(404, {"type": "not_found"})
+
+
+def resident_mcp(root):
+    """A stdio MCP started through cmd.exe, with a ready marker from the handshake."""
+    marker = root / "resident-mcp.pid"
+    script = root / "resident-mcp.py"
+    script.write_text(
+        """import json, os, sys
+from pathlib import Path
+
+for line in sys.stdin:
+    request = json.loads(line)
+    method = request.get("method")
+    if method == "notifications/initialized":
+        Path(sys.argv[1]).write_text(str(os.getpid()), encoding="ascii")
+    if "id" not in request:
+        continue
+    if method == "initialize":
+        result = {"protocolVersion": request["params"]["protocolVersion"], "capabilities": {"tools": {}},
+                  "serverInfo": {"name": "resident-fixture", "version": "1.0"}}
+    else:
+        result = {"tools": []}
+    print(json.dumps({"jsonrpc": "2.0", "id": request["id"], "result": result}), flush=True)
+""",
+        "utf-8",
+    )
+    launcher = root / "resident-mcp.cmd"
+    launcher.write_text(f'@"{sys.executable}" "{script}" "{marker}"\n', "utf-8")
+    return {"type": "stdio", "command": os.environ["ComSpec"],
+            "args": ["/d", "/c", "call", str(launcher)]}, marker
+
+
+def resident_mcp_parent(marker, writer_pid):
+    import psutil
+
+    # A Windows Python virtual environment can introduce a launcher process.
+    return next(p for p in psutil.Process(int(marker.read_text("ascii"))).parents()
+                if p.name().lower() == "cmd.exe" and p.ppid() == writer_pid)
 
 
 class Lab:

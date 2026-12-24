@@ -9,7 +9,7 @@ from codex_collab import Collaboration
 from codex_mcp import run as mcp_run, TOOLS
 from engine import Problem
 from store import Store
-from offline_lab import Lab
+from offline_lab import Lab, resident_mcp, resident_mcp_parent
 from test_dsh_sessions import lab, new
 from test_turn_recovery import wait_for
 
@@ -346,6 +346,7 @@ def test_three_channels_share_written_receipts_and_busy_terminal_waits(tmp_path)
     term.bracketed = True
     term.lock = threading.RLock()
     term.writer_pid = 123
+    term.journal = S(background_count=0)
     term.view = {"status": "busy", "inputReady": True, "sessionChanged": False}
     buf = []
     term.pty = S(write=buf.append)
@@ -354,6 +355,12 @@ def test_three_channels_share_written_receipts_and_busy_terminal_waits(tmp_path)
     x.wake(cid)
     assert x.db.links(cid)[0]["seen"] == 0 and not buf
     term.view["status"] = "idle"
+    term.journal.background_count = 1
+    with patch("native_console.registration",
+               return_value={"native": sid, "status": "idle", "statusAt": 0}):
+        x.wake(cid)
+    assert x.db.links(cid)[0]["seen"] == 0 and not buf
+    term.journal.background_count = 0
     term.view["background"] = 1
     x.wake(cid)
     assert x.db.links(cid)[0]["seen"] == 0 and not buf
@@ -379,11 +386,12 @@ def test_three_channels_share_written_receipts_and_busy_terminal_waits(tmp_path)
 
 
 def test_terminal_delivers_codex_report_after_shell_status_lingers(lab):
-    # Use only the fixture process and its synthetic Codex transcript.
     tid = str(uuid.uuid4())
     transcript_path = transcript(lab.home / "offline-codex", tid)
     cwd = lab.data / "workspace"
+    mcp, marker = resident_mcp(lab.root)
     (lab.cfg / ".claude.json").write_text(json.dumps({"hasCompletedOnboarding": True,
+        "mcpServers": {"resident-fixture": mcp},
         "projects": {cwd.as_posix(): {"hasTrustDialogAccepted": True}}}), "utf-8")
     settings = lab.cfg / "settings.json"
     settings.write_text(json.dumps({**json.loads(settings.read_bytes()),
@@ -394,7 +402,9 @@ def test_terminal_delivers_codex_report_after_shell_status_lingers(lab):
     codex = chat + "/codex/"
     lab.api(codex + "enable", "POST", {"enabled": True})
     lab.api(codex + "link", "POST", {"thread": tid, "confirm": True})
-    lease = lab.api(chat + "/turn", "POST", {"text": "INK_BG_COMMAND_QA"})["terminal"]
+    lab.mock.background_command = ("for i in {1..100}; do [ ! -f ./release-background-bash ] || break; "
+                                   "sleep .25; done; printf BG-SHELL-19")
+    lease = lab.api(chat + "/turn", "POST", {"text": "PINE-27"})["terminal"]
     term = f"{chat}/terminal/{lease}"
     sid = wait_for(lambda: (identity := lab.api(chat + "/identity"))["native"] and identity["id"], 10)
 
@@ -422,13 +432,30 @@ def test_terminal_delivers_codex_report_after_shell_status_lingers(lab):
         time.sleep(.45)
         assert registry()[1]["status"] == status
 
+    wait_for(marker.is_file, 10)
+    mcp_parent = resident_mcp_parent(marker, registry()[1]["pid"])
+    wait_for(lambda: (lab.api(chat)["messages"] or [{}])[-1].get("state") == "done"
+             and snapshot()["status"] == "idle", 15)
+    lab.api(chat + "/turn", "POST", {"text": "INK_BG_COMMAND_QA"})
     wait_for(lambda: registry()[1].get("status") == "shell", 15)
     wait_for(lambda: (view := snapshot())["background"] == 1 and view["inputReady"], 5)
     assert cid in lab.api("runs")["terminalActiveChats"]
+    try:
+        append(transcript_path, record("task_complete", last_agent_message="CX_BG_HELD_QA"))
+        wait_for(lambda: lab.api(codex + "state")["links"][0]["state"] == "completed", 8)
+        time.sleep(2.3)  # Give the automatic delivery loop another pass while Bash is held.
+        assert not any("CX_BG_HELD_QA" in call["prompt"] for call in lab.mock.calls)
+        assert snapshot()["background"] == 1
+        lab.api(codex + "watch", "POST", {"thread": tid, "policy": "manual"})
+    finally:
+        (cwd / "release-background-bash").touch()
+    wait_for(lambda: (lab.api(chat)["messages"] or [{}])[-1].get("text")
+             == "主会话收到原生后台任务通知。", 15)
     wait_for(lambda: registry()[1].get("status") == "idle" and snapshot()["background"] == 0, 15)
     override_status("shell")
-    append(transcript_path, record("task_complete", last_agent_message="CX_SHELL_REPORT_QA"))
-    wait_for(lambda: any("CX_SHELL_REPORT_QA" in call["prompt"] for call in lab.mock.calls), 18)
+    assert mcp_parent.is_running()
+    lab.api(codex + "watch", "POST", {"thread": tid, "policy": "checkpoint:20m"})
+    wait_for(lambda: any("CX_BG_HELD_QA" in call["prompt"] for call in lab.mock.calls), 18)
     wait_for(lambda: any(row["meta"].get("codexReport") for row in lab.api(chat)["messages"]), 12)
     wait_for(lambda: registry()[1].get("status") == "idle", 12)
     override_status("future-editor-status")

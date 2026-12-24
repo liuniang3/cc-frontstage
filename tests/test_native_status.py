@@ -97,38 +97,32 @@ def test_control_reader_is_not_a_second_writer(tmp_path, monkeypatch):
             native_models._readers.discard(pid)
 
 
-def test_terminal_status_needs_current_prompt_and_respects_live_shell(monkeypatch):
+def test_terminal_status_needs_current_prompt():
     from native_console import Console
 
     term = Console.__new__(Console)
     term.control_tail = ""
     term.picker = term.startup_picker = term.bracketed = term.prompt_idle = False
-    term.writer_pid = 123
-    term.journal = SimpleNamespace(background_count=0)
     shell = {"status": "shell"}
-    child_running = True
-    monkeypatch.setattr("native_console.shell_child_running", lambda pid: child_running)
 
     term.observe_input_signal("\x1b[?200")
     term.observe_input_signal("4h")
-    assert term.input_state(shell) == ("busy", False, 1)
+    assert term.input_state(shell) == ("busy", False)
     term.observe_input_signal("\x1b]0;✳")
     term.observe_input_signal(" Claude Code\x1b\\")
-    assert term.input_state(shell) == ("idle", True, 1)
-    child_running = False
-    assert term.input_state(shell) == ("idle", True, 0)
-    assert term.input_state({"status": "future-editor"}) == ("idle", True, 0)
-    assert term.input_state({"status": "waiting"}) == ("waiting", False, 0)
+    assert term.input_state(shell) == ("idle", True)
+    assert term.input_state({"status": "future-editor"}) == ("idle", True)
+    assert term.input_state({"status": "waiting"}) == ("waiting", False)
 
     term.picker = True
-    assert term.input_state(shell) == ("waiting", False, 0)
+    assert term.input_state(shell) == ("waiting", False)
     term.picker = False
     term.observe_input_signal("\x1b]0;◐ Claude Code\x1b\\")
-    assert term.input_state({"status": "future-editor"}) == ("busy", False, 0)
-    assert term.input_state({"status": "busy"}) == ("busy", True, 0)
+    assert term.input_state({"status": "future-editor"}) == ("busy", False)
+    assert term.input_state({"status": "busy"}) == ("busy", True)
     term.observe_input_signal("\x1b[?2004l")
-    assert term.input_state(shell) == ("busy", False, 1)
+    assert term.input_state(shell) == ("busy", False)
 
     term.startup_picker = True
     term.observe_input_signal("\x1b[?2004h")
-    assert term.input_state(None) == ("waiting", False, 0)
+    assert term.input_state(None) == ("waiting", False)
