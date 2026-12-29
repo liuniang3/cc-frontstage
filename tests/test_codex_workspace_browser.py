@@ -412,3 +412,43 @@ def test_codex_markdown_math_images_scoped_links_and_overflow(tmp_path, monkeypa
             br.close()
     finally:
         lab.close()
+
+
+def test_management_switches_and_chat_receipt(tmp_path, monkeypatch):
+    monkeypatch.setenv('ENABLE_TOOL_SEARCH','false')
+    with codex_fixture(tmp_path,monkeypatch) as fx:
+        lab = Lab(tmp_path, os.getenv('INKHARBOR_TEST_EXE'))
+        name = '自主管理验收'
+        lab.mock.frontstage_create = str(fx.project)
+        try:
+            cid, base = init(lab, name)
+            with sync_playwright() as pw:
+                br = browser(pw)
+                pg, errors = window(br, lab, {'width':940,'height':720})
+                panel = reveal(pg, name)
+                manage = panel.get_by_label('允许 Claude 自主管理 Codex 会话')
+                force = panel.get_by_label('允许 Claude 强制接管')
+                expect(manage).not_to_be_checked()
+                expect(force).to_have_count(0)
+                manage.click()
+                expect(manage).to_be_checked()
+                expect(panel.locator('.cxAuthority')).to_contain_text('关闭整个 Codex 桌面端')
+                force.click()
+                expect(force).to_be_checked()
+                wait_for(lambda:state(lab,base)['permissions']['force'],5)
+                manage.click()
+                expect(manage).not_to_be_checked()
+                expect(force).to_have_count(0)
+                manage.click()
+                expect(manage).to_be_checked()
+                expect(force).not_to_be_checked()
+                r = lab.turn(cid,'FRONTSTAGE_CREATE_QA')
+                wait_for(lambda: approvals(lab,cid) or state(lab,base)['links'],30)
+                lab.finish(r)
+                assert not state(lab,base)['actions']
+                for container in (panel,pg.locator('.dshTranscript')):
+                    expect(container.locator('.cxLog summary')).to_contain_text('已新建并关联')
+                assert not errors
+                br.close()
+        finally:
+            lab.close()

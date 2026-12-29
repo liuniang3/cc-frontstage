@@ -109,7 +109,18 @@ function RequestDialog({ request: q, link, Dialog, onReply, close, busy, error, 
   </Dialog>;
 }
 
-export function CodexPanel({cid, api, notify, Dialog, detail, titles, onOpenRef, onOutput, onOutputMenu}) {
+export function ManagementLog({rows}) {
+  if (!rows?.length) return null;
+  const latest = rows.at(-1);
+  const stamp = r => new Date(r.at * 1000).toLocaleString();
+  return <details className="cxLog">
+    <summary>Codex 管理记录 · {rows.length}<span>{stamp(latest)} · {latest.body}</span></summary>
+    <ol>{[...rows].reverse().map(r => <li key={r.id}><time>{stamp(r)}</time> {r.body}
+      {r.thread && <code>{r.thread}</code>}</li>)}</ol>
+  </details>;
+}
+
+export function CodexPanel({cid, receipts, api, notify, Dialog, detail, titles, onOpenRef, onOutput, onOutputMenu}) {
   const links = useMemo(() => replyActions({ detail, titles, onOpenRef, onOutput, onOutputMenu }),
     [detail, titles, onOpenRef, onOutput, onOutputMenu]);
   const base = `chats/${cid}/codex/`;
@@ -215,12 +226,23 @@ export function CodexPanel({cid, api, notify, Dialog, detail, titles, onOpenRef,
   const saveSettings = (k, v, confirm = false) => act('settings', {thread:tid, ...link.options, [k]:v, confirmFullAccess:confirm});
   if (!status) return <div className="cxPanel"><p>正在加载 Codex 工作区…</p></div>;
   return <section className="cxWorkspace" aria-label="Codex 工作区">
+    {enabled && <div className="cxAuthority">
+      <label className="cxToggle"><input type="checkbox" checked={!!status.permissions?.manage} disabled={!!busy}
+        onChange={e=>act('permissions',{manage:e.target.checked,force:false})}/>允许 Claude 自主管理 Codex 会话</label>
+      {status.permissions?.manage && <>
+        <small>本聊天可直接新建、关联或取消关联，调整模型与模式，接管或交回桌面端。已确认完全访问时也可调整沙箱与审批策略。</small>
+        <label className="cxToggle"><input type="checkbox" checked={status.permissions.force} disabled={!!busy}
+          onChange={e=>act('permissions',{manage:true,force:e.target.checked})}/>允许 Claude 强制接管</label>
+        <small className="cxAlert">强制接管会直接关闭整个 Codex 桌面端，中断所有桌面会话正在运行的任务，未发送的草稿可能丢失。</small>
+      </>}
+    </div>}
     {enabled && link && <ThreadStatus link={link}/>}
     <div className="cxPanel" ref={scroller} onScroll={e => {const x=e.currentTarget; stick.current=x.scrollHeight-x.clientHeight-x.scrollTop < 40}}>
       <header><div><small className="cxEyebrow">CLAUDE × CODEX</small><h3><GitBranch size={18}/> Codex 工作区</h3></div>
         <label className="cxToggle"><input type="checkbox" checked={enabled} disabled={busy==='enable'} onChange={async e => {const next=e.target.checked;setEnableIntent(next);await act('enable',{enabled:next});setEnableIntent(null)}}/> 启用协作</label>
       </header>
       {!enabled ? <p className="cxEmpty">开启后，Claude 可以委派给已授权的 Codex 会话。也可以在这里直接与 Codex 对话。</p> : <>
+        <ManagementLog rows={receipts}/>
         <div className="cxConnection"><b><CircleDot size={13}/>{status.cli.running ? '官方 App Server' : 'Codex 未连接'} {status.cli.version}</b>
           {status.cli.path && <code title={status.cli.path}>{status.cli.path}</code>}
           {status.cli.problem && <p className="cxAlert" role="status">{status.cli.problem}</p>}

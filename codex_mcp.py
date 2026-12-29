@@ -29,10 +29,20 @@ def tool(name, description, properties, required=()):
 
 TOOLS = [
     tool("codex_threads", "查找已关联会话和 Codex 桌面会话标题。", {"query": STR}),
-    tool("codex_create", "请求新建 Codex 会话，用户在工作区确认后才创建。创建成功后工作区会发送回报，也可用 codex_status 查会话 ID；同一意图复用 requestId。",
-         {k: STR for k in ("title", "project", "model", "effort", "requestId")}),
-    tool("codex_link", "申请关联已有 Codex 会话，用户确认后关联；默认只读。",
+    tool("codex_create", "在已存在的绝对项目目录新建并关联 Codex 会话。自主管理开启时直接返回 thread，否则等待用户确认。相同意图复用 requestId。",
+         {k: STR for k in ("title", "project", "model", "effort", "requestId")}, ["project"]),
+    tool("codex_link", "用 codex://threads/<id> 或 ID 关联会话，默认只读。未开启自主管理时等待用户确认。",
          {"thread": STR, "title": STR}, ["thread"]),
+    tool("codex_unlink", "取消本聊天与 Codex 会话的关联，保留原生历史。", {"thread": STR}, ["thread"]),
+    tool("codex_settings", "修改关联会话下一轮的模型、思考深度或模式。default 恢复默认。仅在用户已确认完全访问时可更改沙箱和审批策略，不能代批。",
+         {"thread": STR, "model": STR, "effort": STR, "mode": {"enum": ["default", "plan"]},
+          "sandbox": {"enum": ["default", "read-only", "workspace-write", "danger-full-access"]},
+          "approval": {"enum": ["default", "untrusted", "on-request", "never"]}}, ["thread"]),
+    tool("codex_takeover", "尝试取得桌面会话写入权。active 表示桌面正忙，waiting 表示等待释放，acquired 表示接管完成。cancel=true 取消等待。",
+         {"thread": STR, "cancel": BOOL}, ["thread"]),
+    tool("codex_force_takeover", "仅在用户单独授权且普通接管仍在等待时使用。关闭整个 Codex 桌面端，中断所有桌面任务，可能丢失草稿。必须说明原因。",
+         {"thread": STR, "reason": STR}, ["thread", "reason"]),
+    tool("codex_handoff", "等本轮结束后释放写入权，在 Codex 桌面端打开会话，工作台转为只读。", {"thread": STR}, ["thread"]),
     tool("codex_send", "给已关联且由工作区持有写入权的会话发送原文；空闲开启新回合，运行中补充到现有回合。同一意图复用 requestId；queued/unknown 不等于已送达，不要自动重发。",
          {"thread": STR, "message": STR, "requestId": STR}, ["thread", "message"]),
     tool("codex_interrupt", "中断工作区正在运行的已关联 Codex 会话。",
@@ -41,8 +51,8 @@ TOOLS = [
          {"thread": STR, "since": INT, "level": {"enum": ["digest", "full"]}, "includeOutputs": BOOL}, ["thread"]),
     tool("codex_watch", "设置 final / manual / checkpoint:20m / watch:关键词。",
          {"thread": STR, "policy": STR}, ["thread", "policy"]),
-    tool("codex_open", "使用公开会话链接在 Codex 桌面端打开，不转移写入权。", {"thread": STR}),
-    tool("codex_status", "查看当前会话关联、等待用户的事项及回执；不阻塞、不代用户批准或答题。", {}),
+    tool("codex_open", "通过公开链接启动 Codex 桌面端或打开已关联会话，不转移写入权。", {"thread": STR}),
+    tool("codex_status", "查看当前聊天的自主管理与强制接管授权、会话关联、等待用户的事项及回执；不阻塞、不代用户批准或答题。", {}),
 ]
 
 

@@ -556,6 +556,25 @@ function App() {
     clearTimeout(tref.current);
     tref.current = setTimeout(() => T(""), 4200);
   }, []);
+  const [log, setLog] = useState(null);
+  const latestReceipt = runIndex?.codexLog?.[cid];
+  const receipts = log?.cid === cid ? log?.rows : undefined;
+  const after = receipts?.at(-1)?.id || 0;
+  useEffect(() => {
+    if (!latestReceipt || after >= latestReceipt) return;
+    const ctrl = new AbortController();
+    api(`chats/${cid}/codex/log`, 'POST', {after}, ctrl.signal).then(({rows}) => {
+      if (!ctrl.signal.aborted) setLog({cid, rows: [...(receipts || []), ...rows]});
+    }).catch(e => { if (!ctrl.signal.aborted) notify(e.message); });
+    return () => ctrl.abort();
+  }, [cid, latestReceipt, after]);
+  const lastNotice = useRef();
+  useEffect(() => {
+    if (!runIndex) return;
+    const next = runIndex.codexNotice;
+    if (next && lastNotice.current !== undefined && next.id !== lastNotice.current) notify(next.body);
+    lastNotice.current = next?.id || 0;
+  }, [runIndex?.codexNotice?.id, !!runIndex, notify]);
   const canEditSlash = !composerRestoring && !posting && !readingFiles && !modal && !requestedApproval;
   function fetchSkills(force = false) {
     if (!health?.cli || !health.skillsAvailable) return Promise.resolve(null);
@@ -1708,7 +1727,7 @@ function App() {
               正在读取对话…
             </div>
           ) : cid && detail ? (
-            <Transcript key={cid} detail={detail} notify={notify} titles={titles} anchor={anchor} onOpenRef={openRef} onCopyRef={copyRef} Mark={Mark}
+            <Transcript key={cid} receipts={receipts} detail={detail} notify={notify} titles={titles} anchor={anchor} onOpenRef={openRef} onCopyRef={copyRef} Mark={Mark}
               jump={jump} onLocated={locate} view={sessionView} setView={setView} onFork={forkAt} allowFork={conversationMode === "print" && !!health?.fork} onOutput={outputAction} onOutputMenu={outputContext} />
           ) : (
             <Welcome
@@ -1863,7 +1882,7 @@ function App() {
           {detailsMode !== "full" && <div className="dshDetailsResize" role="separator" aria-label="调整右侧面板宽度" title="拖动调整右侧面板宽度，双击恢复默认"
             aria-orientation="vertical" tabIndex={0} onPointerDown={resizeDetails} onPointerMove={resizeDetails}
             onPointerUp={resizeDetails} onPointerCancel={resizeDetails} onDoubleClick={() => persistDetailsWidth(0)} onKeyDown={resizeDetailsKeys}/>}
-          <SessionDetails codex={<CodexPanel key={cid} cid={cid} api={api} notify={notify} Dialog={Modal}
+          <SessionDetails codex={<CodexPanel key={cid} receipts={receipts} cid={cid} api={api} notify={notify} Dialog={Modal}
               detail={detail} titles={titles} onOpenRef={openRef} onOutput={outputAction} onOutputMenu={outputContext}/>} copyResume={async command => { try { await navigator.clipboard.writeText(command); notify("已复制 PowerShell 续聊命令。"); } catch (e) { notify(e.message); } }}
             terminal={<NativeTerminal api={api} detail={detail} health={health} options={{ model: draft.model, effort: draft.effort }} beforeStart={() => optionWrites.current.get(cid)}
               status={nativeTerminal} changed={()=>Promise.allSettled([healthRefresh(),load(detail.id),listRefresh()])}/>}

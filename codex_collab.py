@@ -17,10 +17,15 @@ from codex_events import desktop_snapshot, ident, locate, tail, tidy, LABELS, SE
 from codex_journal import Journal, policy
 from codex_release import ReleaseSettings
 from codex_workspace import Workspace, options
+from codex_mcp import TOOLS as MCP_TOOLS
 from engine import Problem
 
-TOOLS = ("codex_threads", "codex_create", "codex_link", "codex_send", "codex_interrupt",
-         "codex_read", "codex_watch", "codex_open", "codex_status")
+TOOLS = {t['name'] for t in MCP_TOOLS}
+MANAGEMENT = {
+    'codex_create': '新建会话', 'codex_link': '关联会话', 'codex_unlink': '取消关联',
+    'codex_settings': '修改设置', 'codex_takeover': '接管写入', 'codex_force_takeover': '强制接管',
+    'codex_handoff': '交回桌面端', 'codex_open': '打开 Codex 桌面端', 'codex_watch': '修改关注策略',
+}
 
 
 def writer_command(flag, path):
@@ -57,6 +62,7 @@ class Collaboration:
         self.title_checks = {}
         self.holds = {}
         self.pending_state = {}
+        self.force_notice = None
         self.presence = DesktopPresence()
         self.release_settings = ReleaseSettings(self.home, desk.store)
         self.work = workspace(self)
@@ -177,7 +183,7 @@ class Collaboration:
         flags = self.db.get("select focus from cx_chats where chat=?", (cid,))
         actions = self.db.get("select id,kind,thread,args,state,error from cx_actions where chat=? and state in ('confirm','queued','claimed','unknown','failed') order by at", (cid,)) if enabled else []
         return {
-            'enabled': enabled, 'focus': flags[0]['focus'] if flags else 0, 'links': links,
+            'enabled': enabled, 'permissions': self.db.permissions(cid), 'focus': flags[0]['focus'] if flags else 0, 'links': links,
             'actions': [{**r, 'args': json.loads(r['args'])} for r in actions],
             'requests': self.work.pending({r['id'] for r in links}),
             'cli': self.work.app.info(), 'desktopRunning': self.presence.get(),
@@ -193,16 +199,25 @@ class Collaboration:
         project = store.project(store.chat(cid)['project']) or {}
         return str(project.get('path') or getattr(self.desk, 'workspace', self.desk.root))
 
-    def create_request(self, cid, args, *, human=False):
+    def create_request(self, cid, args, *, human=False, direct=False):
         raw_title, raw_project = args.get('title') or 'Codex 会话', args.get('project') or self.project(cid)
         title, project = tidy(raw_title, 160), tidy(raw_project, 4000)
+        if not human and (not args.get('project') or not Path(project).is_absolute() or not Path(project).is_dir()):
+            raise Problem('project 必须是已存在的绝对目录。')
         opts = options({**args, 'effort': args.get('effort') or args.get('thinking')})
         if not human:
             opts = {k: v for k, v in opts.items() if k in ('model', 'effort')}
         elif opts.get('sandbox') == 'danger-full-access':
             self.work.confirm_full(args.get('confirmFullAccess') is True)
-        r = self.db.action(cid, 'create', '', {'title': title, 'project': project, **opts, **({'notify': True} if not human else {})},
-                           args.get('requestId') or (uuid4().hex if human else None), not human)
+        payload = {'title': title, 'project': project, **opts}
+        if not human:
+            payload['notify'] = True
+        r = self.db.action(cid, 'create', '', payload, args.get('requestId') or (uuid4().hex if human else None),
+                           not (human or direct), direct=direct)
+        if direct:
+            if r.pop('claimed'):
+                return self.execute_action(cid, '', 'create', r['id'], payload)
+            return r
         self.actions.set()
         return r
 
@@ -218,17 +233,16 @@ class Collaboration:
             # Do not expose approval contents or user answers to Claude.
             status = self.panel(cid)
             status['requests'] = [{k: q[k] for k in ('thread', 'kind', 'title')} for q in status['requests']]
-            status.pop('fullAccessConfirmed', None)
+            status['permissions']['changeSandbox'] = status.pop('fullAccessConfirmed') and status['permissions']['manage']
             return status
-        if name == 'codex_create':
-            return self.create_request(cid, a)
-        if name == 'codex_link':
-            tid = ident(tid)
-            if any(l['id'] == tid for l in self.db.links(cid)):
-                return {'state': 'linked', 'thread': tid}
-            return self.db.action(cid, 'link', tid, {'title': tidy(a.get('title'), 160) or tid}, confirm=True)
-        if name == 'codex_open' and not tid:
-            return open_desktop()
+        if name in MANAGEMENT:
+            try:
+                result, note = self.manage(cid, name, tid, a)
+            except Problem as exc:
+                self.receipt(cid, tid or '', f'{MANAGEMENT[name]}失败 · {exc}')
+                raise
+            self.receipt(cid, result.get('thread') or tid or '', note, force=name == 'codex_force_takeover')
+            return result
         tid = self.db.linked(cid, tid)
         if name in ('codex_send', 'codex_interrupt'):
             args = {}
@@ -244,10 +258,70 @@ class Collaboration:
             return r
         if name == 'codex_read':
             return self.db.read(cid, tid, a.get('since', 0), a.get('level') == 'full', a.get('includeOutputs') is True)
+
+    def receipt(self, cid, tid, note, *, force=False):
+        body = tidy('Claude · ' + note, 1200)
+        rid = self.db.log(cid, tidy(tid, 100), body)
+        if force:
+            self.force_notice = {'id': rid, 'body': body}
+        self.desk.index_changed()
+
+    def manage(self, cid, name, tid, a):
+        rights = self.db.permissions(cid)
+        if name == 'codex_create':
+            result = self.create_request(cid, a, direct=rights['manage'])
+            status = {'confirm': '申请新建', 'done': '已新建并关联', 'failed': '新建失败'}.get(result['state'], '已提交新建请求')
+            return result, f"{status} · {a.get('title') or 'Codex 会话'} · {a.get('project')}"
+        if name == 'codex_link':
+            tid = ident(tid)
+            title = tidy(a.get('title'), 160) or tid
+            if not any(l['id'] == tid for l in self.db.links(cid)):
+                if not rights['manage']:
+                    return self.db.action(cid, 'link', tid, {'title': title}, confirm=True), '申请关联会话'
+                self.link_thread(cid, tid, title)
+                with self.db.lock, self.db.db:
+                    self.db.db.execute("update cx_actions set state='done' where chat=? and thread=? and kind='link' and state='confirm'", (cid, tid))
+                self.ready.set()
+            return {'state': 'linked', 'thread': tid}, '已关联会话'
         if name == 'codex_open':
-            return open_desktop(tid)
+            return open_desktop(self.db.linked(cid, tid) if tid else None), '已请求打开 Codex 桌面端'
         if name == 'codex_watch':
-            return self.set_policy(cid, tid, a.get('policy'))
+            result = self.set_policy(cid, self.db.linked(cid, tid), a.get('policy'))
+            return result, '关注策略 · ' + result['policy']
+        if not rights['manage']:
+            raise Problem('请在当前聊天的 Codex 面板开启「允许 Claude 自主管理 Codex 会话」。', 403)
+        tid = self.db.linked(cid, tid)
+        if name == 'codex_unlink':
+            self.unlink(cid, tid)
+            return {'state': 'unlinked'}, '已取消关联'
+        if name == 'codex_settings':
+            changes = {k: a[k] for k in ('model', 'effort', 'mode', 'sandbox', 'approval') if k in a}
+            with self.work.gates[tid]:
+                opts = json.loads(self.db.thread(tid)['options'])
+                if 'confirmFullAccess' in a or (not self.desk.store.preference('fullAccessConfirmed') and
+                        any(k in changes and changes[k] != opts.get(k) for k in ('sandbox', 'approval'))):
+                    raise Problem('更改沙箱或审批权限前，请由用户在工作区确认完全访问。', 403)
+                result = self.work.settings(tid, {**opts, **changes})
+            return result, '已修改下轮设置 · ' + ' / '.join(f'{k}={v}' for k, v in changes.items())
+        if name == 'codex_handoff':
+            return self.work.handoff(tid), '已请求交回 Codex 桌面端'
+        if name == 'codex_force_takeover':
+            if not rights['force']:
+                raise Problem('请在当前聊天的 Codex 面板开启「允许 Claude 强制接管」。', 403)
+            reason = tidy(a.get('reason'), 600).strip()
+            if not reason:
+                raise Problem('强制接管必须说明原因。')
+            self.work.force_takeover(cid, tid, autonomous=True)
+            return {'state': 'waiting'}, '已发起强制接管，已请求关闭整个 Codex 桌面端 · 理由：' + reason
+        if name == 'codex_takeover':
+            if a.get('cancel') is True:
+                self.work.cancel_takeover(cid, tid)
+                return {'state': 'cancelled'}, '已取消等待接管'
+            self.work.request_takeover(cid, tid, by_claude=True)
+            with self.work.changed:
+                pending = self.work.waiting.get(tid)
+                state = 'acquired' if not pending else 'active' if pending.state == 'active' else 'waiting'
+            return {'state': state}, {'acquired': '已接管写入', 'active': '等待桌面回合结束', 'waiting': '等待释放写入权'}[state]
 
     def set_policy(self, cid, tid, value):
         mode = policy(value)
@@ -259,6 +333,8 @@ class Collaboration:
         self.desk.store.chat(cid)
         if op == 'state':
             return self.panel(cid)
+        if op == 'log':
+            return {'rows': self.db.get('select id,at,thread,body from cx_log where chat=? and id>? order by id', (cid, a.get('after', 0)))}
         if op == 'enable':
             self.db.enable(cid, a.get('enabled') is True)
             self.start()
@@ -266,6 +342,9 @@ class Collaboration:
             return self.panel(cid)
         if not self.db.enabled(cid):
             raise Problem('请先启用 Codex 协作。', 409)
+        if op == 'permissions':
+            self.db.permissions_set(cid, a.get('manage') is True, a.get('force') is True)
+            return self.panel(cid)
         if op == 'models':
             return {'models': self.work.catalogue(), 'cli': self.work.app.info()}
         if op == 'list':
@@ -324,10 +403,7 @@ class Collaboration:
         if op == 'open':
             return open_desktop(tid)
         if op == 'unlink':
-            self.work.cancel_takeover(cid, tid)
-            with self.lock(cid), self.db.lock, self.db.db:
-                self.db.db.execute('delete from cx_links where chat=? and thread=?', (cid, tid))
-                self.db.db.execute("update cx_actions set state='dismissed' where chat=? and thread=? and state in ('queued','confirm')", (cid, tid))
+            self.unlink(cid, tid)
             return self.panel(cid)
         if op == 'forward':
             seq = int(a.get('seq', 0))
@@ -338,6 +414,12 @@ class Collaboration:
             self.ready.set()
             return {'queued': True}
         raise Problem('未知协作操作。', 404)
+
+    def unlink(self, cid, tid):
+        self.work.cancel_takeover(cid, tid)
+        with self.lock(cid), self.db.lock, self.db.db:
+            self.db.db.execute('delete from cx_links where chat=? and thread=?', (cid, tid))
+            self.db.db.execute("update cx_actions set state='dismissed' where chat=? and thread=? and state in ('queued','confirm')", (cid, tid))
 
     def approve(self, cid, a):
         with self.lock(cid):
@@ -396,25 +478,29 @@ class Collaboration:
                                                   (time.time(), aid)).rowcount
                 if not changed:
                     continue
-                result, error, state = {}, '', 'done'
-                try:
-                    if kind == 'create':
-                        result = self.work.create(cid, args)
-                    else:
-                        self.db.linked(cid, tid)
-                        result = self.work.send(tid, args['message']) if kind == 'send' else self.work.interrupt(tid)
-                except (Problem, OSError) as exc:
-                    state = 'unknown' if isinstance(exc, Disconnected) and exc.uncertain else 'failed'
-                    error = str(exc) if isinstance(exc, Problem) else '无法访问项目文件夹。'
-                with self.db.lock, self.db.db:
-                    self.db.db.execute("update cx_actions set thread=?,state=?,error=?,result=? where id=? and state='claimed'",
-                                       (result.get('thread', tid), state, error, json.dumps(result), aid))
-                if state == 'done' and kind == 'create' and args.get('notify'):
+                result = self.execute_action(cid, tid, kind, aid, args)
+                if result['state'] == 'done' and kind == 'create' and args.get('notify'):
                     thread = result['thread']
                     self.db.record(thread, [event('thread_ready', '', aid, '用户已确认，可向这个会话发送委派任务。')])
                     self.ready.set()
             finally:
                 gate.release()
+
+    def execute_action(self, cid, tid, kind, aid, args):
+        result, error, state = {}, '', 'done'
+        try:
+            if kind == 'create':
+                result = self.work.create(cid, args)
+            else:
+                self.db.linked(cid, tid)
+                result = self.work.send(tid, args['message']) if kind == 'send' else self.work.interrupt(tid)
+        except (Problem, OSError) as exc:
+            state = 'unknown' if isinstance(exc, Disconnected) and exc.uncertain else 'failed'
+            error = str(exc) if isinstance(exc, Problem) else '无法访问项目文件夹。'
+        with self.db.lock, self.db.db:
+            self.db.db.execute("update cx_actions set thread=?,state=?,error=?,result=? where id=? and state='claimed'",
+                               (result.get('thread', tid), state, error, json.dumps(result), aid))
+        return {'id': aid, 'thread': tid, 'state': state, 'error': error, **result}
 
     def action_loop(self):
         while not self.stop.is_set():

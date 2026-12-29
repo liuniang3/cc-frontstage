@@ -651,3 +651,144 @@ def test_official_force_takeover_preserves_completed_history(tmp_path, monkeypat
             desktop.close()
             cx.shutdown()
             d.store.close()
+
+
+def test_claude_management_permissions_and_official_handoff(tmp_path, monkeypatch):
+    with codex_fixture(tmp_path, monkeypatch) as fx:
+        d = SimpleNamespace(store=Store(tmp_path/'workbench.db'), root=tmp_path,
+                            index_changed=lambda:None, on_task_finished=lambda:None)
+        cx = Collaboration(d, home=fx.home)
+        cid, other = d.store.create(), d.store.create()
+        for c in (cid, other):
+            cx.db.enable(c, True)
+        opened = []
+        def launch(tid=None):
+            opened.append(tid)
+            return {'opened': True}
+        monkeypatch.setattr('codex_workspace.open_desktop', launch)
+        monkeypatch.setattr('codex_collab.open_desktop', launch)
+        monkeypatch.setattr('codex_workspace.close_desktop', lambda _: pytest.fail('unexpected close'))
+        def call(name, **args):
+            return cx.tool(cid, 'codex_' + name, args)
+        try:
+            args = dict(title='测试管理', project=str(fx.project), model=MODEL, effort='low', requestId='one')
+            assert call('status')['permissions'] == {'manage':False, 'force':False, 'changeSandbox':False}
+            pending = call('create', **args)
+            assert pending['state'] == 'confirm'
+            existing = str(uuid.uuid4())
+            cx.db.link(other, existing, '合成桌面会话')
+            link = 'codex://threads/' + existing
+            assert call('link', thread=link)['state'] == 'confirm'
+            assert not cx.db.links(cid)
+            for tool in ('unlink','settings','handoff','takeover','force_takeover'):
+                with pytest.raises(Problem, match='自主管理'):
+                    call(tool, thread=existing, reason='测试')
+            assert not opened
+            cx.ui(cid, 'permissions', {'manage':True})
+            assert call('status')['permissions'] == {'manage':True, 'force':False, 'changeSandbox':False}
+            assert not cx.tool(other, 'codex_status', {})['permissions']['manage']
+            assert call('link', thread=link)['thread'] == existing
+            assert call('open', thread=link)['opened'] and opened == [existing]
+            assert call('unlink', thread=existing)['state'] == 'unlinked'
+            assert cx.db.linked(other, existing) == existing
+            for bad in ('.', str(tmp_path/'absent')):
+                with pytest.raises(Problem, match='绝对目录'):
+                    call('create', project=bad)
+            result = call('create', **args)
+            assert result['state'] == 'done' and result['id'] == pending['id'], result
+            tid = result['thread']
+            assert call('create', **args)['thread'] == tid
+            assert len(cx.db.links(cid)) == 1 and Path(cx.db.thread(tid)['project']).samefile(fx.project)
+            assert not cx.panel(cid)['actions']
+            for forbidden in ({'sandbox':'danger-full-access','confirmFullAccess':True}, {'approval':'never'}):
+                with pytest.raises(Problem, match='权限'):
+                    call('settings', thread=tid, **forbidden)
+            assert not d.store.preference('fullAccessConfirmed')
+            cx.ui(cid, 'settings', {'thread':tid,'sandbox':'read-only','approval':'untrusted'})
+            options = call('settings', thread=tid, model=MODEL, effort='high', mode='plan')['options']
+            assert options == dict(model=MODEL, effort='high', mode='plan', sandbox='read-only', approval='untrusted')
+            assert 'mode' not in call('settings', thread=tid, mode='default')['options']
+            cx.work.send(tid, '合成首轮')
+            wait_for(lambda:cx.db.thread(tid)['state']=='completed', 20)
+            assert cx.work.sessions[tid]['options']['effort'] == 'high'
+            assert call('handoff', thread=tid)['pending']
+            cx.work.advance_handoff(tid)
+            assert opened[-1] == tid and cx.db.thread(tid)['owner'] == 'desktop'
+            assert call('takeover', thread=tid)['state'] == 'acquired'
+            assert cx.work.loaded(tid)
+            cx.ui(cid, 'confirmfull', {'thread':tid,'confirmFullAccess':True})
+            assert call('settings', thread=tid, sandbox='workspace-write')['options']['sandbox']=='workspace-write'
+            for name in ('respond','confirmfull','permissions','forceconfirm'):
+                with pytest.raises(Problem):
+                    call(name, thread=tid, decision='accept')
+            rows = cx.ui(cid, 'log', {})['rows']
+            assert all(r['at'] and 'Claude' in r['body'] for r in rows)
+            assert any('交回' in r['body'] and r['thread'] == tid for r in rows)
+            assert not cx.ui(other, 'log', {})['rows']
+        finally:
+            cx.shutdown()
+            d.store.close()
+
+
+def test_claude_force_needs_separate_grant_reason_and_wait(tmp_path, monkeypatch):
+    d = SimpleNamespace(store=Store(tmp_path/'db'), root=tmp_path, index_changed=lambda:None)
+    cx = Collaboration(d, home=tmp_path/'empty')
+    cid, tid = d.store.create(), str(uuid.uuid4())
+    cx.db.enable(cid, True)
+    cx.db.link(cid,tid,'合成会话')
+    cx.db.update_thread(tid, state='running')
+    closes = []
+    monkeypatch.setattr('codex_workspace.close_desktop', lambda protected: closes.append(protected))
+    def run(tool, **kw):
+        return cx.tool(cid, 'codex_'+tool, {'thread':tid, **kw})
+    try:
+        assert not cx.ui(cid,'permissions', {'force': True})['permissions']['force']
+        cx.ui(cid,'permissions', {'manage':True})
+        assert run('takeover')['state']=='active'
+        with pytest.raises(Problem, match='允许 Claude 强制接管'):
+            run('force_takeover', reason='不能关闭')
+        assert run('takeover', cancel=True)['state'] == 'cancelled'
+        cx.ui(cid,'permissions', {'manage':True, 'force':True})
+        with pytest.raises(Problem, match='接管状态'):
+            run('force_takeover', reason='跳过等待')
+        assert run('takeover')['state'] == 'active'
+        with pytest.raises(Problem, match='原因'):
+            run('force_takeover', reason='  ')
+        assert not closes and not cx.force_notice
+        assert run('force_takeover', reason='测试释放')['state']=='waiting'
+        assert closes == [set()] and cx.work.waiting[tid].state=='forced'
+        row = cx.ui(cid,'log',{})['rows'][-1]
+        assert row['id']==cx.force_notice['id'] and '测试释放' in row['body'] and '关闭' in row['body']
+        cx.ui(cid,'permissions', {'manage':False})
+        assert not cx.ui(cid,'permissions', {'manage':True})['permissions']['force']
+    finally:
+        cx.shutdown()
+        d.store.close()
+
+
+def test_completed_history_cannot_wake_or_skip_live_events(tmp_path, monkeypatch):
+    from codex_app_events import event
+    d = SimpleNamespace(store=Store(tmp_path/'db'), root=tmp_path)
+    cx = Collaboration(d, home=tmp_path/'empty')
+    cid, tid = d.store.create(), str(uuid.uuid4())
+    cx.db.enable(cid, True)
+    cx.db.link(cid,tid,'合成会话')
+    def turn(key):
+        return {'id':key,'status':'completed','items':[
+            {'id':str(i),'type':'reasoning','summary':['历史摘要']} for i in range(29)]}
+    pages = {None:{'data':[turn('recent')], 'nextCursor':'page2'}, 'page2':{'data':[turn('anchor')]}}
+    monkeypatch.setattr(cx.work.app,'call',lambda gen, name, p: pages[p.get('cursor')])
+    try:
+        cx.db.record(tid,[event('turn_completed','anchor')],baseline=True)
+        for _ in range(2):
+            cx.work.history(tid,1,'desktop')
+        assert len(cx.db.read(cid,tid,full=True)['events'])==31
+        assert not cx.pending_counts() and not cx.db.prepare(cid, cause='user')
+        cx.db.record(tid,[event('commentary','now','a','新的进度')])
+        pages[None]={'data':[turn('other'),turn('recent')]}
+        cx.work.history(tid,1,'workbench')
+        batch=cx.db.prepare(cid, cause='user')
+        assert '新的进度' in batch['body'] and '历史摘要' not in batch['body']
+    finally:
+        cx.shutdown()
+        d.store.close()

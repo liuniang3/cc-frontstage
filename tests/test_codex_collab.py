@@ -287,7 +287,7 @@ def test_stdio_schema_and_scoped_no_blocking_Claude_tools():
     assert mcp_run(inp, out, lambda *_: {"ok": True}, TOOLS) == 0
     rr = [json.loads(x) for x in out.getvalue().splitlines()]
     assert (
-        len(rr[1]["result"]["tools"]) == 9
+        len(rr[1]["result"]["tools"]) == 14
         and all(t["name"].startswith("codex_") for t in rr[1]["result"]["tools"])
         and not any("wait" in t["name"] for t in rr[1]["result"]["tools"])
         and json.loads(rr[2]["result"]["content"][0]["text"])["ok"]

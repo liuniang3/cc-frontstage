@@ -5,7 +5,7 @@ CC Frontstage 是非官方工作台。Claude 消息仍由原版 Claude Code CLI 
 ## 使用
 
 1. 安装并登录官方 Codex。Windows 先选本机桌面端目录中最近安装且签名有效的 OpenAI CLI，找不到合适候选时从 PATH 查找；此版测试的最低版本为 `0.177.1`。面板显示实际版本和路径。Codex 在自己的 `CODEX_HOME`（默认 `~/.codex`）中自行处理登录，本应用不读取凭证文件，也不修改全局设置。
-2. 在一个 Claude 会话的右侧 **Codex** 标签页开启协作。可以从当前项目新建，或按标题、`codex://threads/<id>` 关联已有桌面会话。Claude 发起新建或关联时，需要用户确认一次。已确认的新建会话就绪后，工作台会把会话 ID 回报给 Claude，供其继续委派。此前版本的关联、关注策略和游标保留，旧的待发送草稿不会被当成新任务自动发送。
+2. 在一个 Claude 会话的右侧 **Codex** 标签页开启协作。可以从当前项目新建，或按标题、`codex://threads/<id>` 关联已有桌面会话。默认由用户逐次确认 Claude 发起的新建或关联。已确认的新建会话就绪后，工作台会把会话 ID 回报给 Claude，供其继续委派。此前版本的关联、关注策略和游标保留，旧的待发送草稿不会被当成新任务自动发送。
 3. 工作台持有写入权时，Claude 和用户共用同一官方进程。空闲发送开始新回合，运行中补充发送至当前回合，也可中断。回复、计划、推理摘要、命令、文件改动、diff 与用量来自官方通知。命令输出默认折叠，只保留节选；不读取或展示原始推理。
 4. 模型、思考、文件沙箱与审批策略可按会话调整；默认不覆盖项目配置。修改在下一次新回合生效，不改变正在运行的回合。待审批操作交给用户，不交给 Claude。需要回传回答时可启用「计划」协作模式，由 Codex 决定是否提问；可稍后处理，选项与「其他」草稿保留。显式或继承到完全访问，沿用工作台的首次全局确认。
 
@@ -25,6 +25,10 @@ CC Frontstage 是非官方工作台。Claude 消息仍由原版 Claude Code CLI 
 
 ## Claude 工具与唤醒
 
-开启本会话的协作后，Claude Code 由当前会话的 `frontstage-codex` MCP 提供 `codex_threads`、`codex_create`、`codex_link`、`codex_send`、`codex_interrupt`、`codex_read`、`codex_watch`、`codex_status`、`codex_open`。只有本机工作台页面可回传用户审批和答案；`codex_status` 只向 Claude 报告等待类型。`queued` 不表示已写入，读回执再决定；结果未知不重发。退回只读时也不重新排队。
+本聊天开启「允许 Claude 自主管理 Codex 会话」后，Claude 可在已有的绝对项目目录中直接新建会话，按链接关联、取消关联，设置模型、思考深度和模式，接管写入或交还桌面端。只有用户已确认过完全访问时，Claude 才能调整沙箱与审批策略。审批请求和提问仍由用户处理。聊天和右侧面板都能展开管理记录。
+
+「允许 Claude 强制接管」默认关闭，关闭自主管理也会撤销这项授权。开启后，普通接管等待期间 Claude 可以说明理由并直接关闭整个 Codex 桌面端，所有桌面会话的任务都会中断，未发送的草稿可能丢失。工作台会显示通知。手动强制接管仍逐次确认。
+
+开启本会话的协作后，Claude Code 由当前会话的 `frontstage-codex` MCP 提供 `codex_threads`、`codex_create`、`codex_link`、`codex_send`、`codex_interrupt`、`codex_read`、`codex_watch`、`codex_status`、`codex_open`。自主管理增加 `codex_unlink`、`codex_settings`、`codex_takeover`、`codex_force_takeover` 和 `codex_handoff`。接管时补齐的已结束回合只作为历史展示。只有本机工作台页面可回传用户审批和答案；`codex_status` 只向 Claude 报告等待类型。`queued` 不表示已写入，读回执再决定；结果未知不重发。退回只读时也不重新排队。
 
 默认每 20 分钟汇总阶段性进度。完成、失败、中断、请求审批或提问是需要关注的事件，两分钟最短唤醒间隔内自动合并。工作中的 Claude 只即时收到需要关注的汇报；用户自己的输入优先。CLI 确认写入后才前移对应回报的交付游标。面板可以选择仅手动、仅完成、检查点或关键词策略，也可手动转发单条事件。

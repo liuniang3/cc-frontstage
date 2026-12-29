@@ -245,10 +245,10 @@ def test_terminal_idle_operations_and_parallel_exit(tmp_path):
             br = browser(pw); pg, errors = window(br, fixture)
             btn(pg,'连接与设置').click()
             pg.route('**/api/updates/check', lambda req: req.fulfill(json={
-                'available':True,'installable':True,'latest':'1.14.1','size':900}))
+                'available':True,'installable':True,'latest':'1.15.1','size':900}))
             setup = pg.get_by_role('dialog', name='连接与设置')
             btn(setup,'检查更新').click()
-            expect(btn(setup,'下载并安装 v1.14.1')).to_be_enabled()
+            expect(btn(setup,'下载并安装 v1.15.1')).to_be_enabled()
             started = time.monotonic()
             with pg.expect_response('**/api/quit') as done:
                 btn(setup,'退出工作台').click()

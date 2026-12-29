@@ -375,7 +375,9 @@ class Desk:
             # Stopping the last job wakes long polls during database teardown.
             if self.closing:
                 return {"rev": rev, "codexPending": {}, "codexFocus": {}, "runs": [], "terminalChats": []}
-            return {"rev": rev, "codexPending":self.codex.pending_counts(), "codexFocus":{r["chat"]:r["focus"] for r in self.codex.db.get("select chat,focus from cx_chats where enabled and focus>0")}, "runs": [j.index() for j in self.active.values()],
+            return {"rev": rev, "codexNotice": self.codex.force_notice,
+                    "codexLog": {r["chat"]:r["latest"] for r in self.codex.db.get("select chat,max(id) as latest from cx_log group by chat")},
+                    "codexPending":self.codex.pending_counts(), "codexFocus":{r["chat"]:r["focus"] for r in self.codex.db.get("select chat,focus from cx_chats where enabled and focus>0")}, "runs": [j.index() for j in self.active.values()],
                     "terminalActiveChats": [t.chat for t in self.terminals.values() if not t.released and t.active()],
                     "terminalRunningChats": [t.chat for t in self.terminals.values() if not t.released and not t.view['sessionChanged'] and t.view['status'] in ACTIVE_STATUS],
                     "terminalChats": [t.chat for t in self.terminals.values() if not t.released]}

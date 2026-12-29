@@ -1,4 +1,4 @@
-import { CodexReport } from "../CodexPanel.jsx";
+import { CodexReport, ManagementLog } from "../CodexPanel.jsx";
 /**
  * DeepSeek Harness Web session display adapter (MIT): conversation view tabs,
  * ChatView flow/width, TurnNavigator ladder/preview and sticky Trajectory turns.
@@ -92,7 +92,7 @@ function TurnNavigator({ turns, selected, go }) {
     </div>}
   </div></nav>;
 }
-export function Transcript({ detail, anchor, jump, onLocated, notify, view, setView, titles, onCopyRef, onOpenRef, onFork, allowFork, Mark, onOutput, onOutputMenu }) {
+export function Transcript({ detail, receipts, anchor, jump, onLocated, notify, view, setView, titles, onCopyRef, onOpenRef, onFork, allowFork, Mark, onOutput, onOutputMenu }) {
   const turns = useMemo(() => splitTurns(detail.messages), [detail.messages]);
   const [selection, setSelection] = useState(null), [follow, setFollow] = useState(true);
   const elements = useRef(new Map()), stream = useRef(null), tail = useRef(true);
@@ -114,7 +114,7 @@ export function Transcript({ detail, anchor, jump, onLocated, notify, view, setV
   }, [location?.mid, location?.epoch, view]);
   useLayoutEffect(() => {
     if (view === "chat" && !location?.mid && tail.current && stream.current) stream.current.scrollTop = stream.current.scrollHeight;
-  }, [detail.messages, view]);
+  }, [detail.messages, receipts, view]);
   function scroll() {
     const box = stream.current;
     if (!box) return;
@@ -181,7 +181,8 @@ export function Transcript({ detail, anchor, jump, onLocated, notify, view, setV
               </div>}
             </article>;
           })}
-          {!turns.length && <p className="loading">这个会话还没有消息。</p>}
+          <ManagementLog rows={receipts}/>
+          {!turns.length && !receipts?.length && <p className="loading">这个会话还没有消息。</p>}
         </div>
       </div>
     </div>

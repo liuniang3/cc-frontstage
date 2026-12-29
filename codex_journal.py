@@ -42,9 +42,12 @@ class Journal:
             CREATE TABLE IF NOT EXISTS cx_links(chat TEXT REFERENCES cx_chats(chat) ON DELETE CASCADE,thread TEXT REFERENCES cx_threads(id),policy TEXT,seen INTEGER DEFAULT 0, force_seq INTEGER DEFAULT 0,linked_at REAL DEFAULT 0,PRIMARY KEY(chat,thread));
             CREATE TABLE IF NOT EXISTS cx_events(thread TEXT,seq INTEGER,key TEXT,kind TEXT,tier INTEGER,title TEXT,text TEXT,data TEXT,turn TEXT,ts TEXT,at REAL,PRIMARY KEY(thread,seq), UNIQUE(thread,key));
             CREATE TABLE IF NOT EXISTS cx_actions(id TEXT PRIMARY KEY,chat TEXT REFERENCES cx_chats(chat) ON DELETE CASCADE,kind TEXT,thread TEXT,args TEXT,state TEXT,at REAL);
+            CREATE TABLE IF NOT EXISTS cx_log(id INTEGER PRIMARY KEY AUTOINCREMENT,chat TEXT REFERENCES cx_chats(chat) ON DELETE CASCADE,at REAL,thread TEXT,body TEXT);
+            CREATE INDEX IF NOT EXISTS cx_log_chat ON cx_log(chat,id);
             CREATE TABLE IF NOT EXISTS cx_batches(id TEXT PRIMARY KEY,chat TEXT REFERENCES cx_chats(chat) ON DELETE CASCADE,ranges TEXT,body TEXT,state TEXT,at REAL);
             """)
             for table, additions in {
+                "cx_chats": {"manage": "integer default 0", "force": "integer default 0"},
                 "cx_threads": {"owner": "text default 'desktop'", "origin": "text default 'desktop'",
                                "project": "text default ''", "options": "text default '{}'",
                                "usage": "text default '{}'"},
@@ -84,6 +87,20 @@ class Journal:
                 "insert into cx_chats(chat,enabled) values(?,?) on conflict(chat) do update set enabled=excluded.enabled",
                 (cid, int(on)),
             )
+
+    def permissions(self, cid):
+        rows = self.get("select manage,force from cx_chats where chat=? and enabled", (cid,))
+        manage = bool(rows and rows[0]["manage"])
+        return {"manage": manage, "force": manage and bool(rows[0]["force"])}
+
+    def permissions_set(self, cid, manage, force):
+        with self.lock, self.db:
+            self.db.execute("update cx_chats set manage=?,force=? where chat=?", (manage, manage and force, cid))
+
+    def log(self, cid, tid, body):
+        with self.lock, self.db:
+            return self.db.execute("insert into cx_log(chat,at,thread,body) values(?,?,?,?)",
+                                   (cid, time.time(), tid, tidy(body, 1200))).lastrowid
 
     def focus(self, cid):
         with self.lock, self.db:
@@ -232,26 +249,34 @@ class Journal:
             "hasMore": len(rows) == 150 and last < head,
         }
 
-    def action(self, cid, kind, tid, args, request=None, confirm=False):
+    def action(self, cid, kind, tid, args, request=None, confirm=False, *, direct=False):
         raw = json.dumps(
             [cid, kind, tid, request if request else args],
             sort_keys=True,
             ensure_ascii=False,
         )
         aid = hashlib.sha256(raw.encode()).hexdigest()[:32]
-        state = "confirm" if confirm else "queued"
+        state = "claimed" if direct else "confirm" if confirm else "queued"
         body = json.dumps(args, ensure_ascii=False)
         with self.lock, self.db:
-            self.db.execute(
+            inserted = self.db.execute(
                 "insert or ignore into cx_actions(id,chat,kind,thread,args,state,at) values(?,?,?,?,?,?,?)",
                 (aid, cid, kind, tid, body, state, time.time()),
             )
+            claimed = bool(inserted.rowcount)
+            if direct and not claimed:
+                claimed = bool(self.db.execute(
+                    "update cx_actions set state='claimed',at=? where id=? and state='confirm' and args=?",
+                    (time.time(), aid, body)).rowcount)
             row = self.get(
                 "select id,state,args,thread,error,result from cx_actions where id=? and chat=?", (aid, cid)
             )[0]
             if row["args"] != body:
                 raise Problem("相同回执 ID 已用于不同内容。", 409)
-            return {k: row[k] for k in ("id", "state", "thread", "error")} | json.loads(row["result"])
+            result = {k: row[k] for k in ("id", "state", "thread", "error")} | json.loads(row["result"])
+            if direct:
+                result["claimed"] = claimed
+            return result
 
     def prepare(
         self, cid, *, cause="timer", working=False, terminal_busy=False, now=None

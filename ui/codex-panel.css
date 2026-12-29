@@ -91,3 +91,15 @@
 .cxApproval footer{display:flex;justify-content:flex-end;flex-wrap:wrap;gap:7px;padding-top:9px}
 .cxPanel button.cxForce{color:var(--warn,#b67930)}
 .codexReleaseSetting { margin: 12px 0; padding: 10px 12px; overflow-wrap: anywhere; }
+
+.cxAuthority {display:grid;gap:5px;flex:none;max-height:30%;overflow:auto;padding:8px 12px;border-bottom:1px solid var(--line);font-size:12px}
+.cxAuthority .cxToggle {cursor:pointer}
+.cxAuthority input {accent-color:var(--green);margin:0}
+.cxAuthority small {padding-left:18px;font-size:11px;line-height:1.45}
+.cxAuthority small:not(.cxAlert) {color:var(--muted)}
+.cxLog {font-size:12px;line-height:1.6;border:1px solid var(--line);border-radius:9px;padding:8px 10px;min-width:0;overflow-wrap:anywhere}
+.cxLog summary {cursor:pointer;color:var(--muted)}
+.cxLog summary span {display:block;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;color:var(--text)}
+.cxLog ol {max-height:220px;overflow:auto;margin:6px 0 0;padding:0;list-style:none}
+.cxLog li {border-top:1px solid var(--line);padding:5px 0}
+.cxLog time,.cxLog code {display:block;color:var(--muted);font-size:11px}

@@ -126,4 +126,4 @@ CC Frontstage从本机 `claude --help` 读取 `--permission-mode` 的选项，�
 
 ### Codex 协作
 
-在会话详情切到 **Codex**，打开「启用协作」。可直接和 Codex 对话、查看进度并处理审批 / 提问，也可让 Claude 申请新建或关联 Codex 会话，再自动委派和纠偏。无需运行中继聊天；请安装支持该协议的官方 Codex CLI（0.177.1 或以上）。已有桌面会话默认只读，接管与交还以原生写入权为准。见 [配置与交付语义](CODEX_COLLABORATION.md)。
+在会话详情切到 **Codex**，打开「启用协作」。可直接和 Codex 对话、查看进度并处理审批 / 提问，也可让 Claude 申请新建或关联 Codex 会话，再自动委派和纠偏。也可按聊天开启 Claude 自主管理，强制接管需要单独授权。无需运行中继聊天；请安装支持该协议的官方 Codex CLI（0.177.1 或以上）。已有桌面会话默认只读，接管与交还以原生写入权为准。见 [配置与交付语义](CODEX_COLLABORATION.md)。

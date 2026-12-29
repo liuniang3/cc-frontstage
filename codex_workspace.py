@@ -35,6 +35,7 @@ class Takeover:
     deadline: float | None = None
     next_try: float = 0
     confirmation: tuple[str, float, bool] | None = None
+    by_claude: bool = False
 
 
 class TakeoverCancelled(Exception):
@@ -224,13 +225,13 @@ class Workspace:
                 break
             stop = False
             for t in values:
-                if t['id'] == anchor and previous_owner == 'workbench':
+                if t['id'] == anchor:
+                    if previous_owner == 'desktop':
+                        # The desktop projection omits the originating user message.
+                        turns.append({**t, 'items': [i for i in t.get('items', []) if i.get('type') == 'userMessage']})
                     stop = True
                     break
                 turns.append(t)
-                if t['id'] == anchor:
-                    stop = True
-                    break
             cursor = page.get('nextCursor')
             if stop or not anchor or not cursor:
                 break
@@ -243,7 +244,12 @@ class Workspace:
                     events.append(event('turn_interrupted', tid2, text='Codex 进程已重启，未自动重发。'))
             elif end:
                 events.append(end)
-            self.db.record(tid, events, baseline=not anchor and previous_owner == 'desktop')
+            # Historical rows remain visible and manually forwardable, but never
+            # wake Claude or move the delivery cursor past a concurrent live event.
+            if t.get('status') != 'inProgress':
+                for e in events:
+                    e['tier'] = 0
+            self.db.record(tid, events)
 
     def acquire(self, tid, *, recover=False, intent=None):
         with self.gates[tid]:
@@ -298,7 +304,7 @@ class Workspace:
         # native writer lock remains the final authority in all races.
         return self.db.thread(tid)['state'] in DESKTOP_WORKING
 
-    def request_takeover(self, cid, tid):
+    def request_takeover(self, cid, tid, *, by_claude=False):
         with self.gates[tid]:
             with self.changed:
                 if (pending := self.waiting.get(tid)) and pending.state != 'timedout':
@@ -316,7 +322,7 @@ class Workspace:
             with self.changed:
                 now = time.monotonic()
                 self.waiting[tid] = Takeover(cid, 'active' if active else 'releasing',
-                                             None if active else now + RELEASE_TIMEOUT, now + 1)
+                                             None if active else now + RELEASE_TIMEOUT, now + 1, by_claude=by_claude)
                 self.errors.pop(tid, None)
         return True
 
@@ -348,7 +354,7 @@ class Workspace:
             if intent and intent.chat == cid and intent.confirmation and intent.confirmation[0] == token:
                 intent.confirmation = None
 
-    def force_takeover(self, cid, tid, token):
+    def force_takeover(self, cid, tid, token=None, *, autonomous=False):
         if not self.desktop_close.acquire(blocking=False):
             raise Problem('另一次强制接管正在关闭 Codex 桌面端。', 409)
         try:
@@ -357,11 +363,17 @@ class Workspace:
                 with self.changed:
                     intent = self.force_intent(cid, tid)
                     confirm = intent.confirmation
-                    if not confirm or confirm[0] != token:
-                        raise Problem('请重新确认强制接管。', 409)
+                    if autonomous:
+                        if not self.db.permissions(cid)['force']:
+                            raise Problem('请在 Codex 面板开启「允许 Claude 强制接管」。', 403)
+                    else:
+                        if not confirm or confirm[0] != token:
+                            raise Problem('请重新确认强制接管。', 409)
+                        if time.monotonic() > confirm[1] or (active and not confirm[2]):
+                            intent.confirmation = None
+                            raise Problem('会话状态已变化，请重新确认强制接管。', 409)
                     intent.confirmation = None
-                    if time.monotonic() > confirm[1] or (active and not confirm[2]):
-                        raise Problem('会话状态已变化，请重新确认强制接管。', 409)
+                    intent.by_claude = autonomous
                     intent.state = 'closing'
                     self.errors.pop(tid, None)
                 try:
@@ -371,6 +383,8 @@ class Workspace:
                     with self.changed:
                         intent.state = 'timedout'
                         self.errors[tid] = str(exc) if isinstance(exc, Problem) else '无法关闭 Codex 桌面端。'
+                    if autonomous:
+                        raise Problem(self.errors[tid], 409) from exc
                     return
                 with self.changed:
                     intent.state = 'forced'
@@ -408,6 +422,8 @@ class Workspace:
                 if forced:
                     with self.changed:
                         self.notices[tid] = FORCE_DONE
+                if intent.by_claude:
+                    self.cx.receipt(intent.chat, tid, '强制接管成功' if forced else '已接管写入')
             except TakeoverCancelled:
                 return
             except (Problem, OSError) as exc:
@@ -421,10 +437,12 @@ class Workspace:
                         self.errors[tid] = ('强制接管超时：会话仍被另一个 Codex 进程占用。' if forced else
                             '等待超时：Codex 仍持有写入权。请在桌面端切走此会话；如果刚设置了释放延迟，请先手动重启 Codex，再试一次。')
                         intent.state = 'timedout'
-                        return
                     else:
                         self.errors[tid] = str(exc) if isinstance(exc, Problem) else '无法读取 Codex 会话状态。'
-                    self.waiting.pop(tid, None)
+                        self.waiting.pop(tid, None)
+                    error = self.errors[tid]
+                if intent.by_claude:
+                    self.cx.receipt(intent.chat, tid, '接管未完成 · ' + error)
 
     def unload(self, tid, gen):
         with self.changed:
